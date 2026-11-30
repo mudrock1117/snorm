@@ -299,7 +299,8 @@ class ModuleSet(nn.Module):
         """Snapshot the checkpoint-initialized AHDR parameters for anchoring."""
         if self.cdfkd_config is None or not (
                 self.cdfkd_config.get('e2_anchor', False) or
-                self.cdfkd_config.get('e2_consistency', False)):
+                self.cdfkd_config.get('e2_consistency', False) or
+                self.cdfkd_config.get('object_feature_consistency', False)):
             return
         params = tuple(self.proj_norm.render_net.parameters())
         self._cdfkd_e2_anchor_params = tuple(
@@ -314,6 +315,11 @@ class ModuleSet(nn.Module):
             print('[E2 CONSISTENCY] snapshotted {} official render parameters weight={}'.format(
                 sum(param.numel() for param in params),
                 self.cdfkd_config['e2_consistency_weight'],
+            ))
+        if self.cdfkd_config.get('object_feature_consistency', False):
+            print('[OBJECT FEATURE] snapshotted {} official render parameters weight={}'.format(
+                sum(param.numel() for param in params),
+                self.cdfkd_config['object_feature_consistency_weight'],
             ))
 
     def _cdfkd_e2_anchor_loss(self):
@@ -376,6 +382,48 @@ class ModuleSet(nn.Module):
         return (1.0 - F.cosine_similarity(
             current_flat, reference_flat, dim=1, eps=1e-8
         )).mean()
+
+    @staticmethod
+    def _cdfkd_object_feature_consistency_loss(current, reference, targets,
+                                               img_metas):
+        """Cosine consistency on GT-aligned C4 regions only.
+
+        The reference is the frozen official-E2 clean-source C4 tensor. The
+        current tensor is the trainable-E2 adversarial C4 tensor before the
+        feature adapter. GT boxes are projected to C4 by the actual valid image
+        extent, then each object crop is pooled to one channel descriptor.
+        """
+        losses = []
+        _, _, feat_h, feat_w = current.size()
+        for index, target in enumerate(targets):
+            boxes = target['boxes']
+            if boxes.numel() == 0:
+                continue
+            img_w = max(float(img_metas[index]['img_shape'][0]), 1.0)
+            img_h = max(float(img_metas[index]['img_shape'][1]), 1.0)
+            for box in boxes:
+                x1 = int(torch.floor(box[0].detach() * feat_w / img_w).item())
+                y1 = int(torch.floor(box[1].detach() * feat_h / img_h).item())
+                x2 = int(torch.ceil(box[2].detach() * feat_w / img_w).item())
+                y2 = int(torch.ceil(box[3].detach() * feat_h / img_h).item())
+                x1 = max(0, min(feat_w - 1, x1))
+                y1 = max(0, min(feat_h - 1, y1))
+                x2 = max(x1 + 1, min(feat_w, x2))
+                y2 = max(y1 + 1, min(feat_h, y2))
+                current_obj = current[index:index + 1, :, y1:y2, x1:x2]
+                reference_obj = reference[index:index + 1, :, y1:y2, x1:x2]
+                current_vec = F.adaptive_avg_pool2d(
+                    current_obj.float(), 1
+                ).view(1, -1)
+                reference_vec = F.adaptive_avg_pool2d(
+                    reference_obj.float(), 1
+                ).view(1, -1)
+                losses.append(1.0 - F.cosine_similarity(
+                    current_vec, reference_vec, dim=1, eps=1e-8
+                ).mean())
+        if not losses:
+            return current.sum() * 0.0
+        return torch.stack(losses).mean()
 
     @staticmethod
     def _cdfkd_adapter_anchor_loss(feature, feature_base):
@@ -607,10 +655,17 @@ class ModuleSet(nn.Module):
                 return torch.cat(rendered_parts, dim=0)
 
             reference_rendered = None
-            if config.get('e2_consistency', False):
+            reference_object_feature = None
+            if (config.get('e2_consistency', False) or
+                    config.get('object_feature_consistency', False)):
                 reference_rendered = self._cdfkd_official_e2_render(
                     images, targets, microbatch=joint_microbatch
                 )
+            if config.get('object_feature_consistency', False):
+                with torch.no_grad():
+                    reference_object_feature = self.back_norm_w_snorm(
+                        reference_rendered.detach()
+                    ).detach()
             clean_rendered = _joint_render_microbatched(images)
             clean = self._cdfkd_advsp_detect(
                 clean_rendered, img_metas, targets
@@ -655,6 +710,13 @@ class ModuleSet(nn.Module):
             consistency_raw = self._cdfkd_render_consistency_loss(
                 clean_rendered, reference_rendered
             )
+        object_feature_raw = zero
+        if config.get('object_feature_consistency', False):
+            if reference_object_feature is None:
+                raise RuntimeError('[OBJECT FEATURE] reference C4 is missing')
+            object_feature_raw = self._cdfkd_object_feature_consistency_loss(
+                adversarial[4], reference_object_feature, targets, img_metas
+            )
         adapter_anchor_raw = zero
         if config.get('adapter_anchor', False):
             adapter_anchor_raw = self._cdfkd_adapter_anchor_loss(
@@ -680,6 +742,8 @@ class ModuleSet(nn.Module):
             'e2_anchor_weight': anchor_weight,
             'e2_consistency_raw': consistency_raw,
             'e2_consistency_weight': config.get('e2_consistency_weight', 0.0),
+            'object_feature_raw': object_feature_raw,
+            'object_feature_weight': config.get('object_feature_consistency_weight', 0.0),
             'adapter_anchor_raw': adapter_anchor_raw,
             'adapter_anchor_weight': config.get('adapter_anchor_weight', 0.0),
             'loss_hard_object': zero,
