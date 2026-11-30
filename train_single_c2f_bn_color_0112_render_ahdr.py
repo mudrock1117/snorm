@@ -867,7 +867,7 @@ a3_controller=None):
                         if bool(_cdfkd_inner.teacher.cdfkd_config.get(
                                 'adapter_anchor', False)):
                             print(
-                                '[ADAPTER ANCHOR] raw={:.8e} weight={:.4f} 
+                                '[ADAPTER ANCHOR] raw={:.8e} weight={:.4f} '
                                 'weighted={:.8e}'.format(
                                     float(_cdfkd['adapter_anchor_raw'].detach().item()),
                                     float(_cdfkd['adapter_anchor_weight']),
