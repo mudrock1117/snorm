@@ -167,6 +167,32 @@ def resolve_cdfkd_config(environ=None):
         'detection_gate_floor': float(env.get('SNORM_CDFKD_DETECTION_GATE_FLOOR', config.get('detection_gate_floor', 0.25))),
         'detection_gate_margin': float(env.get('SNORM_CDFKD_DETECTION_GATE_MARGIN', config.get('detection_gate_margin', 0.05))),
     })
+    # Validate explicit contamination before the generic AdvSP normalization
+    # below forces legacy mechanisms off. Otherwise a bad gated launch would
+    # be silently rewritten instead of failing fast.
+    if config.get('detection_benefit_gate', False):
+        incompatible = []
+        if config.get('source_diversification', False):
+            incompatible.append('source_diversification')
+        if config.get('rgb_adapter', False):
+            incompatible.append('rgb_adapter')
+        if config.get('global_weight', 0.0) != 0.0:
+            incompatible.append('global_fkd')
+        if config.get('instance_weight', 0.0) != 0.0:
+            incompatible.append('instance_fkd')
+        if config.get('hard_object', False):
+            incompatible.append('hard_object')
+        if config.get('e2_anchor', False):
+            incompatible.append('e2_anchor')
+        if config.get('e2_consistency', False):
+            incompatible.append('e2_consistency')
+        if config.get('object_feature_consistency', False):
+            incompatible.append('object_feature_consistency')
+        if incompatible:
+            raise ValueError(
+                'Detection-gated AdvSP must stay isolated from legacy '
+                'CDFKD mechanisms: %s' % ', '.join(incompatible)
+            )
     if config['advsp']:
         config.update({
             'rgb_adapter': False, 'feature_adapter': True,
