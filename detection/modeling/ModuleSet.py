@@ -462,14 +462,49 @@ class ModuleSet(nn.Module):
         proposals, rpn_losses, _, _ = self.rpn_norm(
             image, feature, img_metas, targets
         )
-        _, box_losses, _, _, _, _, _, _, _ = self.box_head_norm(
+        _, box_losses, _, _, _, class_logits, labels, _, _ = self.box_head_norm(
             feature, proposals, img_metas, targets
         )
-        return image, feature, rpn_losses, box_losses, feature_base
+        return (image, feature, rpn_losses, box_losses, feature_base,
+                class_logits, labels)
 
     @staticmethod
     def _cdfkd_advsp_det_loss(result):
         return sum(result[2].values()) + sum(result[3].values())
+
+    @staticmethod
+    def _cdfkd_positive_gt_confidence(result):
+        """Detached mean correct-class probability over sampled positive ROIs."""
+        class_logits, labels = result[5], result[6]
+        if isinstance(labels, (list, tuple)):
+            labels = torch.cat(labels, dim=0)
+        positive = labels > 0
+        if int(positive.sum().item()) == 0:
+            return class_logits.new_tensor(1.0)
+        logits = class_logits[positive]
+        positive_labels = labels[positive]
+        probs = F.softmax(logits, dim=1)
+        return probs.gather(
+            1, positive_labels.unsqueeze(1)
+        ).squeeze(1).mean().detach()
+
+    def _cdfkd_detection_benefit_gate(self, clean, adversarial):
+        """Reliability gate from source GT classification semantics.
+
+        AdvSP is allowed at full strength when positive-ROI correct-class
+        confidence stays within an absolute margin of the clean branch.
+        Larger semantic drops smoothly reduce the detached adversarial weight,
+        but a configurable floor keeps hard examples active and prevents the
+        gate from degenerating into disabling AdvSP.
+        """
+        clean_conf = self._cdfkd_positive_gt_confidence(clean)
+        adv_conf = self._cdfkd_positive_gt_confidence(adversarial)
+        margin = float(self.cdfkd_config.get('detection_gate_margin', 0.05))
+        floor = float(self.cdfkd_config.get('detection_gate_floor', 0.25))
+        excess_drop = torch.relu(clean_conf - adv_conf - margin)
+        relative_drop = excess_drop / clean_conf.clamp(min=1e-6)
+        gate = (1.0 - relative_drop).clamp(min=floor, max=1.0).detach()
+        return gate, clean_conf, adv_conf
 
     def _forward_cdfkd_advsp(self, images, img_metas, targets):
         config = self.cdfkd_config
@@ -686,6 +721,14 @@ class ModuleSet(nn.Module):
                 adv_rendered.detach(), img_metas, targets
             )
         mu = config['advsp_mu']
+        detection_gate = clean[1].new_tensor(1.0)
+        clean_gt_conf = clean[1].new_tensor(0.0)
+        adv_gt_conf = clean[1].new_tensor(0.0)
+        if config.get('detection_benefit_gate', False):
+            detection_gate, clean_gt_conf, adv_gt_conf = (
+                self._cdfkd_detection_benefit_gate(clean, adversarial)
+            )
+        effective_mu = mu * detection_gate
         advsp_diagnostics = {
             'factors': factor_diagnostics,
             'delta_mean': delta_values.detach().mean(),
@@ -693,13 +736,17 @@ class ModuleSet(nn.Module):
             'delta_max': delta_values.detach().max(),
             'image_diff_mean': (adv_rendered.detach() - clean_rendered.detach()).abs().mean(),
             'image_diff_max': (adv_rendered.detach() - clean_rendered.detach()).abs().max(),
+            'detection_gate': detection_gate.detach(),
+            'clean_gt_conf': clean_gt_conf.detach(),
+            'adv_gt_conf': adv_gt_conf.detach(),
+            'effective_mu': effective_mu.detach(),
         }
         rpn_losses = {
-            key: clean[2][key] + mu * adversarial[2][key]
+            key: clean[2][key] + effective_mu * adversarial[2][key]
             for key in clean[2]
         }
         box_losses = {
-            key: clean[3][key] + mu * adversarial[3][key]
+            key: clean[3][key] + effective_mu * adversarial[3][key]
             for key in clean[3]
         }
         zero = clean[1].sum() * 0.0
