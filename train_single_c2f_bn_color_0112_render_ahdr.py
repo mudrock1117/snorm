@@ -943,11 +943,13 @@ a3_controller=None):
                                     'detection_benefit_gate', False)):
                                 print(
                                     '[ADVSP DETECTION GATE] clean_gt_conf={:.6f} '
-                                    'adv_gt_conf={:.6f} gate={:.6f} '
-                                    'floor={:.4f} margin={:.4f} '
+                                    'adv_gt_conf={:.6f} clean_pos={} adv_pos={} '
+                                    'gate={:.6f} floor={:.4f} margin={:.4f} '
                                     'effective_mu={:.6f}'.format(
                                         float(_advdiag['clean_gt_conf'].item()),
                                         float(_advdiag['adv_gt_conf'].item()),
+                                        int(_advdiag['clean_positive_rois']),
+                                        int(_advdiag['adv_positive_rois']),
                                         float(_gate.item()),
                                         float(_cdfkd_inner.teacher.cdfkd_config[
                                             'detection_gate_floor']),
