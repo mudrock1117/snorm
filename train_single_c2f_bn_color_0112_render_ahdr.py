@@ -2186,6 +2186,28 @@ def main(det_cfg, args):
 
               elif _exp == 'CDFKD':
                   _cfg = _teacher.cdfkd_config
+                  _cdfkd_incompatible = []
+                  if bool(det_cfg.C1_SOURCE_DIVERSIFICATION.ENABLED):
+                      _cdfkd_incompatible.append('C1_SOURCE_DIVERSIFICATION')
+                  if bool(det_cfg.SELECTIVE_AHDR.ENABLED):
+                      _cdfkd_incompatible.append('SELECTIVE_AHDR')
+                  if bool(det_cfg.C2_STRUCTURE_GUIDANCE.ENABLED):
+                      _cdfkd_incompatible.append('C2_STRUCTURE_GUIDANCE')
+                  if bool(det_cfg.C3_DETECTION_BENEFIT.ENABLED):
+                      _cdfkd_incompatible.append('C3_DETECTION_BENEFIT')
+                  if bool(
+                          det_cfg.C3V2_DETECTION_SEMANTIC_BENEFIT.ENABLED):
+                      _cdfkd_incompatible.append(
+                          'C3V2_DETECTION_SEMANTIC_BENEFIT'
+                      )
+                  if bool(det_cfg.B2_OBJECT_AWARE.ENABLED):
+                      _cdfkd_incompatible.append('B2_OBJECT_AWARE')
+                  if _cdfkd_incompatible:
+                      raise RuntimeError(
+                          '[CDFKD] incompatible legacy mechanisms must be '
+                          'disabled: %s' % _cdfkd_incompatible
+                      )
+                  print('[CDFKD ISOLATION AUDIT] legacy mechanisms disabled')
                   _cdfkd_joint = bool(_cfg.get('e2_joint', False))
                   for _parameter in model_without_ddp.parameters():
                       _parameter.requires_grad_(False)
