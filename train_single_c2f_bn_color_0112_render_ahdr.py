@@ -752,13 +752,18 @@ a3_controller=None):
                         _cdfkd.get('e2_consistency_raw', raw_global_loss * 0.0)
                         * float(_cdfkd.get('e2_consistency_weight', 0.0))
                     )
+                    raw_object_feature_loss = (
+                        _cdfkd.get('object_feature_raw', raw_global_loss * 0.0)
+                        * float(_cdfkd.get('object_feature_weight', 0.0))
+                    )
                     raw_adapter_anchor_loss = (
                         _cdfkd.get('adapter_anchor_raw', raw_global_loss * 0.0)
                         * float(_cdfkd.get('adapter_anchor_weight', 0.0))
                     )
                     total_cdfkd_loss = (
                         sum(loss_dict_cdfkd.values()) + raw_anchor_loss
-                        + raw_consistency_loss + raw_adapter_anchor_loss
+                        + raw_consistency_loss + raw_object_feature_loss
+                        + raw_adapter_anchor_loss
                     )
                     total_cdfkd_loss.backward()
 
@@ -850,9 +855,19 @@ a3_controller=None):
                                 )
                             )
                         if bool(_cdfkd_inner.teacher.cdfkd_config.get(
+                                'object_feature_consistency', False)):
+                            print(
+                                '[OBJECT FEATURE] raw={:.8e} weight={:.4f} '
+                                'weighted={:.8e}'.format(
+                                    float(_cdfkd['object_feature_raw'].detach().item()),
+                                    float(_cdfkd['object_feature_weight']),
+                                    float(raw_object_feature_loss.detach().item()),
+                                )
+                            )
+                        if bool(_cdfkd_inner.teacher.cdfkd_config.get(
                                 'adapter_anchor', False)):
                             print(
-                                '[ADAPTER ANCHOR] raw={:.8e} weight={:.4f} '
+                                '[ADAPTER ANCHOR] raw={:.8e} weight={:.4f} 
                                 'weighted={:.8e}'.format(
                                     float(_cdfkd['adapter_anchor_raw'].detach().item()),
                                     float(_cdfkd['adapter_anchor_weight']),
@@ -1903,6 +1918,7 @@ def main(det_cfg, args):
                 and bool(
                     model_without_ddp.teacher.cdfkd_config.get('e2_anchor', False)
                     or model_without_ddp.teacher.cdfkd_config.get('e2_consistency', False)
+                    or model_without_ddp.teacher.cdfkd_config.get('object_feature_consistency', False)
                 )):
             model_without_ddp.teacher.snapshot_cdfkd_e2_anchor()
         if 'current_epoch' in checkpoint and args.use_current_epoch:
