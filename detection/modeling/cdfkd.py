@@ -221,6 +221,29 @@ def resolve_cdfkd_config(environ=None):
             raise ValueError('CDFKD %s must be non-negative' % key)
     if not (0.0 < config['hard_min_weight'] <= config['hard_max_weight']):
         raise ValueError('CDFKD hard weights require 0 < min <= max')
+    if config.get('detection_benefit_gate', False):
+        incompatible = []
+        if config.get('source_diversification', False):
+            incompatible.append('source_diversification')
+        if config.get('rgb_adapter', False):
+            incompatible.append('rgb_adapter')
+        if config.get('global_weight', 0.0) != 0.0:
+            incompatible.append('global_fkd')
+        if config.get('instance_weight', 0.0) != 0.0:
+            incompatible.append('instance_fkd')
+        if config.get('hard_object', False):
+            incompatible.append('hard_object')
+        if config.get('e2_anchor', False):
+            incompatible.append('e2_anchor')
+        if config.get('e2_consistency', False):
+            incompatible.append('e2_consistency')
+        if config.get('object_feature_consistency', False):
+            incompatible.append('object_feature_consistency')
+        if incompatible:
+            raise ValueError(
+                'Detection-gated AdvSP must stay isolated from legacy '
+                'CDFKD mechanisms: %s' % ', '.join(incompatible)
+            )
     return config
 
 
