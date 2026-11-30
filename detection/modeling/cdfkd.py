@@ -66,6 +66,7 @@ for _advsp_name, _advsp_mode in {
     'feature_advsp_e2_consistency': dict(random_only=False, csg=True, tsg=True, scg=True, object_protect=False, e2_joint=True, e2_consistency=True, adapter_anchor=True),
     'feature_advsp_e2_consistency_strong': dict(random_only=False, csg=True, tsg=True, scg=True, object_protect=False, e2_joint=True, e2_consistency=True, adapter_anchor=True, e2_consistency_weight=1.0, adapter_anchor_weight=0.05),
     'feature_advsp_object_feature': dict(random_only=False, csg=True, tsg=True, scg=True, object_protect=False, e2_joint=True, object_feature_consistency=True, adapter_anchor=True, object_feature_consistency_weight=0.1, adapter_anchor_weight=0.05),
+    'feature_advsp_detection_gate': dict(random_only=False, csg=True, tsg=True, scg=True, object_protect=False, e2_joint=True, detection_benefit_gate=True, adapter_anchor=True, adapter_anchor_weight=0.05, detection_gate_floor=0.25, detection_gate_margin=0.05),
     'feature_advsp_no_phase': dict(random_only=False, csg=True, tsg=True, scg=False, object_protect=False),
     'feature_advsp_color': dict(random_only=False, csg=True, tsg=False, scg=False, object_protect=False),
     'feature_advsp_texture': dict(random_only=False, csg=False, tsg=True, scg=False, object_protect=False),
@@ -85,6 +86,9 @@ for _advsp_name, _advsp_mode in {
         e2_consistency=bool(_advsp_mode.get('e2_consistency', False)),
         object_feature_consistency=bool(_advsp_mode.get('object_feature_consistency', False)),
         adapter_anchor=bool(_advsp_mode.get('adapter_anchor', False)),
+        detection_benefit_gate=bool(_advsp_mode.get('detection_benefit_gate', False)),
+        detection_gate_floor=float(_advsp_mode.get('detection_gate_floor', 0.25)),
+        detection_gate_margin=float(_advsp_mode.get('detection_gate_margin', 0.05)),
         e2_consistency_weight=float(_advsp_mode.get('e2_consistency_weight', 0.1)),
         object_feature_consistency_weight=float(_advsp_mode.get('object_feature_consistency_weight', 0.1)),
         adapter_anchor_weight=float(_advsp_mode.get('adapter_anchor_weight', 0.01)),
@@ -128,6 +132,7 @@ def resolve_cdfkd_config(environ=None):
         'SNORM_CDFKD_E2_CONSISTENCY': ('e2_consistency', _env_bool),
         'SNORM_CDFKD_OBJECT_FEATURE_CONSISTENCY': ('object_feature_consistency', _env_bool),
         'SNORM_CDFKD_ADAPTER_ANCHOR': ('adapter_anchor', _env_bool),
+        'SNORM_CDFKD_DETECTION_GATE': ('detection_benefit_gate', _env_bool),
     }
     for name, (key, parser) in overrides.items():
         if name in env:
@@ -159,6 +164,8 @@ def resolve_cdfkd_config(environ=None):
         'e2_consistency_weight': float(env.get('SNORM_CDFKD_E2_CONSISTENCY_W', config.get('e2_consistency_weight', 0.1))),
         'object_feature_consistency_weight': float(env.get('SNORM_CDFKD_OBJECT_FEATURE_W', config.get('object_feature_consistency_weight', 0.1))),
         'adapter_anchor_weight': float(env.get('SNORM_CDFKD_ADAPTER_ANCHOR_W', config.get('adapter_anchor_weight', 0.01))),
+        'detection_gate_floor': float(env.get('SNORM_CDFKD_DETECTION_GATE_FLOOR', config.get('detection_gate_floor', 0.25))),
+        'detection_gate_margin': float(env.get('SNORM_CDFKD_DETECTION_GATE_MARGIN', config.get('detection_gate_margin', 0.05))),
     })
     if config['advsp']:
         config.update({
@@ -179,6 +186,7 @@ def resolve_cdfkd_config(environ=None):
     config.setdefault('e2_consistency', False)
     config.setdefault('object_feature_consistency', False)
     config.setdefault('adapter_anchor', False)
+    config.setdefault('detection_benefit_gate', False)
     config.setdefault('hard_object', False)
     config.setdefault('hard_object_weight', 0.0)
     config.setdefault('hard_min_weight', 0.5)
@@ -197,6 +205,12 @@ def resolve_cdfkd_config(environ=None):
         raise ValueError('Object feature consistency requires joint E2 training')
     if config.get('adapter_anchor', False) and not config['feature_adapter']:
         raise ValueError('Adapter anchor requires the feature adapter')
+    if config.get('detection_benefit_gate', False) and not config.get('advsp', False):
+        raise ValueError('Detection-benefit gate requires AdvSP')
+    if not (0.0 < config['detection_gate_floor'] <= 1.0):
+        raise ValueError('Detection gate floor must satisfy 0 < floor <= 1')
+    if config['detection_gate_margin'] < 0.0:
+        raise ValueError('Detection gate margin must be non-negative')
     for key in ('e2_anchor_weight', 'e2_consistency_weight',
                 'object_feature_consistency_weight', 'adapter_anchor_weight'):
         if config[key] < 0.0:
