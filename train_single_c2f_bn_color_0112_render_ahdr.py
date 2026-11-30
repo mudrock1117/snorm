@@ -934,14 +934,42 @@ a3_controller=None):
                                     float(_advdiag['image_diff_max'].item()),
                                 )
                             )
+                            _adv_mu = float(
+                                _cdfkd_inner.teacher.cdfkd_config['advsp_mu']
+                            )
+                            _gate = _advdiag.get('detection_gate')
+                            _effective_mu = _advdiag.get('effective_mu')
+                            if bool(_cdfkd_inner.teacher.cdfkd_config.get(
+                                    'detection_benefit_gate', False)):
+                                print(
+                                    '[ADVSP DETECTION GATE] clean_gt_conf={:.6f} '
+                                    'adv_gt_conf={:.6f} gate={:.6f} '
+                                    'floor={:.4f} margin={:.4f} '
+                                    'effective_mu={:.6f}'.format(
+                                        float(_advdiag['clean_gt_conf'].item()),
+                                        float(_advdiag['adv_gt_conf'].item()),
+                                        float(_gate.item()),
+                                        float(_cdfkd_inner.teacher.cdfkd_config[
+                                            'detection_gate_floor']),
+                                        float(_cdfkd_inner.teacher.cdfkd_config[
+                                            'detection_gate_margin']),
+                                        float(_effective_mu.item()),
+                                    )
+                                )
+                            _logged_mu = (
+                                float(_effective_mu.item())
+                                if _effective_mu is not None else _adv_mu
+                            )
                             print(
                                 '[ADVSP LOSS] clean={:.6f} adv={:.6f} '
-                                'mu={:.4f} total={:.6f}'.format(
+                                'mu={:.4f} effective_mu={:.6f} '
+                                'total={:.6f}'.format(
                                     float(_cdfkd['advsp_clean_loss'].item()),
                                     float(_cdfkd['advsp_adv_loss'].item()),
-                                    float(_cdfkd_inner.teacher.cdfkd_config['advsp_mu']),
+                                    _adv_mu,
+                                    _logged_mu,
                                     float((_cdfkd['advsp_clean_loss'] +
-                                           _cdfkd_inner.teacher.cdfkd_config['advsp_mu'] *
+                                           _logged_mu *
                                            _cdfkd['advsp_adv_loss']).item()),
                                 )
                             )
