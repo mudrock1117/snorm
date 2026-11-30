@@ -474,19 +474,24 @@ class ModuleSet(nn.Module):
 
     @staticmethod
     def _cdfkd_positive_gt_confidence(result):
-        """Detached mean correct-class probability over sampled positive ROIs."""
+        """Detached GT confidence and sampled-positive count for gate auditing."""
         class_logits, labels = result[5], result[6]
         if isinstance(labels, (list, tuple)):
             labels = torch.cat(labels, dim=0)
         positive = labels > 0
-        if int(positive.sum().item()) == 0:
-            return class_logits.new_tensor(1.0)
+        positive_count = int(positive.sum().item())
+        if positive_count == 0:
+            # No positive ROI is not evidence of perfect semantic preservation.
+            # Return a neutral confidence and let the gate fall back to its
+            # conservative floor below.
+            return class_logits.new_tensor(0.0), positive_count
         logits = class_logits[positive]
         positive_labels = labels[positive]
         probs = F.softmax(logits, dim=1)
-        return probs.gather(
+        confidence = probs.gather(
             1, positive_labels.unsqueeze(1)
         ).squeeze(1).mean().detach()
+        return confidence, positive_count
 
     def _cdfkd_detection_benefit_gate(self, clean, adversarial):
         """Reliability gate from source GT classification semantics.
@@ -497,14 +502,17 @@ class ModuleSet(nn.Module):
         but a configurable floor keeps hard examples active and prevents the
         gate from degenerating into disabling AdvSP.
         """
-        clean_conf = self._cdfkd_positive_gt_confidence(clean)
-        adv_conf = self._cdfkd_positive_gt_confidence(adversarial)
+        clean_conf, clean_positive = self._cdfkd_positive_gt_confidence(clean)
+        adv_conf, adv_positive = self._cdfkd_positive_gt_confidence(adversarial)
         margin = float(self.cdfkd_config.get('detection_gate_margin', 0.05))
         floor = float(self.cdfkd_config.get('detection_gate_floor', 0.25))
-        excess_drop = torch.relu(clean_conf - adv_conf - margin)
-        relative_drop = excess_drop / clean_conf.clamp(min=1e-6)
-        gate = (1.0 - relative_drop).clamp(min=floor, max=1.0).detach()
-        return gate, clean_conf, adv_conf
+        if clean_positive == 0 or adv_positive == 0:
+            gate = clean_conf.new_tensor(floor)
+        else:
+            excess_drop = torch.relu(clean_conf - adv_conf - margin)
+            relative_drop = excess_drop / clean_conf.clamp(min=1e-6)
+            gate = (1.0 - relative_drop).clamp(min=floor, max=1.0)
+        return gate.detach(), clean_conf, adv_conf, clean_positive, adv_positive
 
     def _forward_cdfkd_advsp(self, images, img_metas, targets):
         config = self.cdfkd_config
@@ -724,8 +732,11 @@ class ModuleSet(nn.Module):
         detection_gate = clean[1].new_tensor(1.0)
         clean_gt_conf = clean[1].new_tensor(0.0)
         adv_gt_conf = clean[1].new_tensor(0.0)
+        clean_positive_rois = 0
+        adv_positive_rois = 0
         if config.get('detection_benefit_gate', False):
-            detection_gate, clean_gt_conf, adv_gt_conf = (
+            (detection_gate, clean_gt_conf, adv_gt_conf,
+             clean_positive_rois, adv_positive_rois) = (
                 self._cdfkd_detection_benefit_gate(clean, adversarial)
             )
         effective_mu = mu * detection_gate
@@ -739,6 +750,8 @@ class ModuleSet(nn.Module):
             'detection_gate': detection_gate.detach(),
             'clean_gt_conf': clean_gt_conf.detach(),
             'adv_gt_conf': adv_gt_conf.detach(),
+            'clean_positive_rois': clean_positive_rois,
+            'adv_positive_rois': adv_positive_rois,
             'effective_mu': effective_mu.detach(),
         }
         rpn_losses = {
