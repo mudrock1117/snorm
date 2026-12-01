@@ -1,4 +1,5 @@
 import os
+import errno
 import torch
 import copy
 import random
@@ -243,6 +244,7 @@ class SNorm(nn.Module):
         # directory is created and the original tensor path is preserved.
         self._diag_enabled = os.environ.get('SNORM_DIAG', '0') == '1'
         self._diag_call_index = 0
+        self._inference_audit_call_index = 0
         self._c2_enabled = False
         self._c2_cue_type = 'high_frequency_residual'
         self._c2_strength = 0.20
@@ -328,6 +330,100 @@ class SNorm(nn.Module):
             sample_id=sample_id,
             call_id='call_%06d' % call_index,
         )
+
+    def _next_inference_audit_ids(self, batch_size):
+        """Allocate domain-agnostic per-sample IDs without touching inputs."""
+        start = self._inference_audit_call_index
+        self._inference_audit_call_index += int(batch_size)
+        rank = os.environ.get('RANK', '0')
+        if rank == '0':
+            return ['sample_%06d' % (start + index)
+                    for index in range(int(batch_size))]
+        return ['sample_r%s_%06d' % (rank, start + index)
+                for index in range(int(batch_size))]
+
+    def _record_inference_audit(self, sample_ids, step, base, raw_render,
+                                previous, output,
+                                output_before_structure=None):
+        """Append detached scalar-only restoration statistics to one CSV."""
+        eps = 1e-6
+        with torch.no_grad():
+            base_d = base.detach()
+            raw_d = raw_render.detach()
+            previous_d = previous.detach()
+            output_d = output.detach()
+            reduce_dims = tuple(range(1, output_d.dim()))
+            base_scale = base_d.abs().mean(dim=reduce_dims)
+            previous_scale = previous_d.abs().mean(dim=reduce_dims)
+            step_change = (
+                (output_d - previous_d).abs().mean(dim=reduce_dims)
+                / (previous_scale + eps)
+            )
+            raw_to_base = (
+                (raw_d - base_d).abs().mean(dim=reduce_dims)
+                / (base_scale + eps)
+            )
+            raw_to_previous = (
+                (raw_d - previous_d).abs().mean(dim=reduce_dims)
+                / (previous_scale + eps)
+            )
+            output_to_base = (
+                (output_d - base_d).abs().mean(dim=reduce_dims)
+                / (base_scale + eps)
+            )
+            flat_output = output_d.contiguous().view(output_d.size(0), -1)
+            output_mean = flat_output.mean(dim=1)
+            output_std = flat_output.std(dim=1, unbiased=False)
+            if output_before_structure is None:
+                structure_delta = output_mean.new_zeros(output_mean.shape)
+            else:
+                before_d = output_before_structure.detach()
+                before_scale = before_d.abs().mean(dim=reduce_dims)
+                structure_delta = (
+                    (output_d - before_d).abs().mean(dim=reduce_dims)
+                    / (before_scale + eps)
+                )
+            columns = [
+                step_change, raw_to_base, raw_to_previous, output_to_base,
+                output_mean, output_std, structure_delta,
+            ]
+            scalar_columns = [value.detach().cpu().tolist()
+                              for value in columns]
+
+        audit_dir = os.environ.get(
+            'SNORM_INFERENCE_AUDIT_DIR', './debug/snorm_inference_audit'
+        )
+        os.makedirs(audit_dir, exist_ok=True)
+        csv_path = os.path.join(audit_dir, 'inference_audit.csv')
+        header = ('sample_id,step,step_change,raw_to_base,'
+                  'raw_to_previous,output_to_base,output_mean,output_std,'
+                  'structure_delta\n')
+        try:
+            header_fd = os.open(
+                csv_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL
+            )
+            try:
+                os.write(header_fd, header.encode('utf-8'))
+            finally:
+                os.close(header_fd)
+        except OSError as error:
+            if error.errno != errno.EEXIST:
+                raise
+
+        rows = []
+        for index, sample_id in enumerate(sample_ids):
+            values = [column[index] for column in scalar_columns]
+            rows.append(
+                '%s,%d,%s\n' % (
+                    sample_id, int(step),
+                    ','.join('%.10g' % float(value) for value in values),
+                )
+            )
+        append_fd = os.open(csv_path, os.O_WRONLY | os.O_APPEND)
+        try:
+            os.write(append_fd, ''.join(rows).encode('utf-8'))
+        finally:
+            os.close(append_fd)
 
     def _clip_internal_params(self):
         self.alpha_ba.data.clamp_(0.1, 10.0)
@@ -850,6 +946,13 @@ class SNorm(nn.Module):
                 _all_steps = {}
                 _all_refs = {}
                 _diag = self._new_diagnostic_recorder()
+                _inference_audit = (
+                    os.environ.get('SNORM_INFERENCE_AUDIT', '0') == '1'
+                )
+                _audit_sample_ids = (
+                    self._next_inference_audit_ids(save_im0.size(0))
+                    if _inference_audit else None
+                )
                 _diag_target_masks = None
                 if _diag is not None:
                     _diag.record_inputs(feats, save_im0)
@@ -859,9 +962,14 @@ class SNorm(nn.Module):
                             (feats.size(-2), feats.size(-1)),
                         )
 
-                _previous = save_im0 if _diag is not None else None
+                _previous = save_im0 if (_diag is not None or _inference_audit) else None
                 _raw_render = self._legacy_render_tensor(feats_mem[0], save_im0, feats_mem[1])
                 output = _raw_render * _res_w + save_im0 * (1 - _res_w)
+                if _inference_audit:
+                    self._record_inference_audit(
+                        _audit_sample_ids, 1, save_im0, _raw_render,
+                        _previous, output,
+                    )
                 if _diag is not None:
                     _diag.record_ahdr_step(
                         1, feats_mem[0], feats_mem[1], _previous, _raw_render, output, _diag_target_masks
@@ -871,9 +979,14 @@ class SNorm(nn.Module):
                     _all_refs[1] = feats_mem[0].clone()
 
                 if _steps >= 2:
-                    _previous = output if _diag is not None else None
+                    _previous = output if (_diag is not None or _inference_audit) else None
                     _raw_render = self._legacy_render_tensor(feats_mem[1], output, feats_mem[3])
                     output = _raw_render * _res_w + save_im0 * (1 - _res_w)
+                    if _inference_audit:
+                        self._record_inference_audit(
+                            _audit_sample_ids, 2, save_im0, _raw_render,
+                            _previous, output,
+                        )
                     if _diag is not None:
                         _diag.record_ahdr_step(
                             2, feats_mem[1], feats_mem[3], _previous, _raw_render, output, _diag_target_masks
@@ -883,9 +996,14 @@ class SNorm(nn.Module):
                         _all_refs[2] = feats_mem[1].clone()
 
                 if _steps >= 3:
-                    _previous = output if _diag is not None else None
+                    _previous = output if (_diag is not None or _inference_audit) else None
                     _raw_render = self._legacy_render_tensor(feats_mem[2], output, feats_mem[3])
                     output = _raw_render * _res_w + save_im0 * (1 - _res_w)
+                    if _inference_audit:
+                        self._record_inference_audit(
+                            _audit_sample_ids, 3, save_im0, _raw_render,
+                            _previous, output,
+                        )
                     if _diag is not None:
                         _diag.record_ahdr_step(
                             3, feats_mem[2], feats_mem[3], _previous, _raw_render, output, _diag_target_masks
@@ -895,9 +1013,14 @@ class SNorm(nn.Module):
                         _all_refs[3] = feats_mem[2].clone()
 
                 if _steps >= 4:
-                    _previous = output if _diag is not None else None
+                    _previous = output if (_diag is not None or _inference_audit) else None
                     _raw_render = self._legacy_render_tensor(feats_mem[3], output, feats_mem[3])
                     output = _raw_render * _res_w + save_im0 * (1 - _res_w)
+                    if _inference_audit:
+                        self._record_inference_audit(
+                            _audit_sample_ids, 4, save_im0, _raw_render,
+                            _previous, output,
+                        )
                     if _diag is not None:
                         _diag.record_ahdr_step(
                             4, feats_mem[3], feats_mem[3], _previous, _raw_render, output, _diag_target_masks
@@ -907,9 +1030,14 @@ class SNorm(nn.Module):
                         _all_refs[4] = feats_mem[3].clone()
 
                 if _steps >= 5:
-                    _previous = output if _diag is not None else None
+                    _previous = output if (_diag is not None or _inference_audit) else None
                     _raw_render = self._legacy_render_tensor(feats_mem[4], output, feats_mem[3])
                     output = _raw_render * _res_w + save_im0 * (1 - _res_w)
+                    if _inference_audit:
+                        self._record_inference_audit(
+                            _audit_sample_ids, 5, save_im0, _raw_render,
+                            _previous, output,
+                        )
                     if _diag is not None:
                         _diag.record_ahdr_step(
                             5, feats_mem[4], feats_mem[3], _previous, _raw_render, output, _diag_target_masks
@@ -924,10 +1052,17 @@ class SNorm(nn.Module):
                     _s6_ref = feats_mem[min(_s6_idx, len(feats_mem) - 1)]
                     if _do_debug:
                         _all_refs[6] = _s6_ref.clone()
-                    _previous = output if _diag is not None else None
+                    _previous = output if (_diag is not None or _inference_audit) else None
                     _raw_render = self._legacy_render_tensor(_s6_ref, output, feats_mem[3])
                     output = _raw_render * _res_w + save_im0 * (1 - _res_w)
+                    _output_before_structure = output if _inference_audit else None
                     output = self._apply_structure_guidance(save_im0, output)
+                    if _inference_audit:
+                        self._record_inference_audit(
+                            _audit_sample_ids, 6, save_im0, _raw_render,
+                            _previous, output,
+                            output_before_structure=_output_before_structure,
+                        )
                     if _diag is not None:
                         _diag.record_ahdr_step(
                             6, _s6_ref, feats_mem[3], _previous, _raw_render, output, _diag_target_masks
