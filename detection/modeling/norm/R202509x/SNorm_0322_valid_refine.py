@@ -917,7 +917,26 @@ class SNorm(nn.Module):
             save_im0 = self.norm_back(save_im0)
 
             _res_w = float(os.environ.get('SNORM_RES_W', '0.6'))
-            _steps = int(os.environ.get('SNORM_STEPS', '6'))
+            _normal_steps = int(os.environ.get('SNORM_STEPS', '6'))
+            _inference_ablation_steps = int(os.environ.get(
+                'SNORM_INFERENCE_STEP_ABLATION', '0'
+            ))
+            if _inference_ablation_steps not in range(7):
+                raise ValueError(
+                    'SNORM_INFERENCE_STEP_ABLATION must be one of '
+                    '{0,1,2,3,4,5,6}, got %s'
+                    % _inference_ablation_steps
+                )
+            if _inference_ablation_steps != 0:
+                if self.training or os.environ.get(
+                        '_SNORM_INFERENCE_STEP_ABLATION_ALLOWED', '0') != '1':
+                    raise RuntimeError(
+                        'SNORM_INFERENCE_STEP_ABLATION is allowed only by '
+                        'the explicit --test-only evaluation path'
+                    )
+                _steps = _inference_ablation_steps
+            else:
+                _steps = _normal_steps
 
             if _ablation == 'passthrough':
                 output = feats

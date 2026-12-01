@@ -1494,6 +1494,30 @@ def main(det_cfg, args):
     global best_mAP, best_sum_mAP, best_step
     global current_foggy_mAP, current_night_mAP
     global best_foggy_mAP, best_night_mAP
+    try:
+        _inference_ablation_steps = int(os.environ.get(
+            'SNORM_INFERENCE_STEP_ABLATION', '0'
+        ))
+    except ValueError:
+        raise ValueError(
+            'SNORM_INFERENCE_STEP_ABLATION must be an integer in '
+            '{0,1,2,3,4,5,6}'
+        )
+    if _inference_ablation_steps not in range(7):
+        raise ValueError(
+            'SNORM_INFERENCE_STEP_ABLATION must be one of '
+            '{0,1,2,3,4,5,6}, got %s'
+            % _inference_ablation_steps
+        )
+    if _inference_ablation_steps != 0:
+        if not args.test_only:
+            raise RuntimeError(
+                'SNORM_INFERENCE_STEP_ABLATION is allowed only with '
+                '--test-only'
+            )
+        os.environ['_SNORM_INFERENCE_STEP_ABLATION_ALLOWED'] = '1'
+    else:
+        os.environ.pop('_SNORM_INFERENCE_STEP_ABLATION_ALLOWED', None)
     print('----num_workers:', det_cfg.DATALOADER.NUM_WORKERS)
     
     # 只在非测试模式下加载训练数据
