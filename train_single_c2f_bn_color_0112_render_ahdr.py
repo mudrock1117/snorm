@@ -944,12 +944,19 @@ a3_controller=None):
                                 print(
                                     '[ADVSP DETECTION GATE] clean_gt_conf={:.6f} '
                                     'adv_gt_conf={:.6f} clean_pos={} adv_pos={} '
+                                    'raw_drop={:.6f} excess_drop={:.6f} '
+                                    'relative_drop={:.6f} sensitivity={:.4f} '
                                     'gate={:.6f} floor={:.4f} margin={:.4f} '
                                     'effective_mu={:.6f}'.format(
                                         float(_advdiag['clean_gt_conf'].item()),
                                         float(_advdiag['adv_gt_conf'].item()),
                                         int(_advdiag['clean_positive_rois']),
                                         int(_advdiag['adv_positive_rois']),
+                                        float(_advdiag['raw_detection_drop'].item()),
+                                        float(_advdiag['excess_detection_drop'].item()),
+                                        float(_advdiag['relative_detection_drop'].item()),
+                                        float(_cdfkd_inner.teacher.cdfkd_config[
+                                            'detection_gate_sensitivity']),
                                         float(_gate.item()),
                                         float(_cdfkd_inner.teacher.cdfkd_config[
                                             'detection_gate_floor']),
@@ -2298,6 +2305,18 @@ def main(det_cfg, args):
                   print('  [CDFKD] Adapter LR:', _cdfkd_lr)
                   print('  [CDFKD] E2 LR:', _e2_lr)
                   print('[CDFKD ACCURACY CONFIG]', _cfg)
+                  if bool(_cfg.get('detection_benefit_gate', False)):
+                      print(
+                          '[CDFKD GATE CONFIG] preset={} margin={:.4f} '
+                          'floor={:.4f} sensitivity={:.4f} advsp_mu={:.4f} '
+                          'adapter_anchor_weight={:.4f}'.format(
+                              _cfg['preset'], _cfg['detection_gate_margin'],
+                              _cfg['detection_gate_floor'],
+                              _cfg['detection_gate_sensitivity'],
+                              _cfg['advsp_mu'],
+                              _cfg['adapter_anchor_weight'],
+                          )
+                      )
                   print(
                       '[CDFKD TRAINABLE PARAMS]',
                       [(name, _count(module.parameters()))

@@ -172,3 +172,41 @@ Global FKD, instance FKD, hard-object, E2 anchor, E2 consistency, and object-fea
 ## 20. Recommended First Experiment
 
 [INFO] Run only `feature_advsp_detection_gate` first. At early steps verify `[CDFKD ACCURACY CONFIG]`, `[CDFKD OPTIMIZER AUDIT]`, `[ADVSP DETECTION GATE]`, `[ADVSP LOSS]`, `[CDFKD GRAD]`, adapter-anchor output, factor gradients/updates/clamp fractions, CUDA peak memory, and the absence of FKD/hard-object/E2-consistency/object-feature logs. Compare Fog and Night separately against Feature Det-only and Strong Consistency; do not judge only by Sum.
+
+## Detection-Benefit Gate V2
+
+### V1 experimental result and activation weakness
+
+[INFO] V1 did not resolve the Fog/Night trade-off: its best reported point was Fog 0.4067, Night 0.4242, Sum 0.8309 at step 200, followed by Fog 0.3981, Night 0.4228, Sum 0.8210 at step 1000. Logs showed gate values usually near 1.0. The 0.05 absolute margin ignored common 3–5 point confidence drops, and sensitivity 1.0 produced a weak slope beyond the margin.
+
+### V2 motivation and formula
+
+[INFO] `feature_advsp_detection_gate_v2` changes only gate response. It inherits the complete V1 pipeline and isolation, with margin 0.02, floor 0.25, and sensitivity 4.0:
+
+`raw_drop = clean_gt_conf - adv_gt_conf`
+
+`excess_drop = relu(raw_drop - margin)`
+
+`relative_drop = excess_drop / max(clean_gt_conf, 1e-6)`
+
+`gate = clamp(1 - sensitivity * relative_drop, floor, 1)`
+
+`effective_mu = advsp_mu * gate`
+
+Gate remains detached. If either branch has zero sampled positive ROIs, gate is set directly to floor and normal gate calculation is skipped.
+
+### V1 compatibility
+
+[INFO] `feature_advsp_detection_gate` remains margin 0.05, floor 0.25, sensitivity 1.0. Sensitivity defaults to 1.0 for every preset that does not specify it, preserving historical behavior.
+
+### Loss, optimizer, gradients, and isolation
+
+[INFO] V2 keeps the same objective:
+
+`L = Lclean_rpn + Lclean_roi + effective_mu * (Ladv_rpn + Ladv_roi) + 0.05 * Ladapter_anchor`.
+
+The MAX stage remains ungated. RPN and ROI share one effective mu. Optimizer remains Feature Adapter at 1e-4 plus E2 render at 2e-6 under the exact whitelist. Expected gradients remain RGB=0, Feature>0, Render>0, Detector=0. No FKD, hard-object, E2/object consistency, source diversification, RGB adapter, or object protection is enabled.
+
+### Work directory and first protocol
+
+[INFO] Preset-derived output isolation writes V2 to `CDFKD/feature_advsp_detection_gate_v2/`, separate from V1 and historical experiments. First run should keep every non-gate hyperparameter identical to V1. Inspect the expanded gate log (`raw_drop`, `excess_drop`, `relative_drop`, sensitivity, gate, effective mu), gradients, MAX factor updates, adapter anchor, peak memory, Fog, and Night independently before any follow-up change.

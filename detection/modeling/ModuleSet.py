@@ -506,13 +506,22 @@ class ModuleSet(nn.Module):
         adv_conf, adv_positive = self._cdfkd_positive_gt_confidence(adversarial)
         margin = float(self.cdfkd_config.get('detection_gate_margin', 0.05))
         floor = float(self.cdfkd_config.get('detection_gate_floor', 0.25))
+        sensitivity = float(self.cdfkd_config.get(
+            'detection_gate_sensitivity', 1.0
+        ))
+        raw_drop = clean_conf - adv_conf
         if clean_positive == 0 or adv_positive == 0:
+            excess_drop = clean_conf.new_zeros(())
+            relative_drop = clean_conf.new_zeros(())
             gate = clean_conf.new_tensor(floor)
         else:
-            excess_drop = torch.relu(clean_conf - adv_conf - margin)
+            excess_drop = torch.relu(raw_drop - margin)
             relative_drop = excess_drop / clean_conf.clamp(min=1e-6)
-            gate = (1.0 - relative_drop).clamp(min=floor, max=1.0)
-        return gate.detach(), clean_conf, adv_conf, clean_positive, adv_positive
+            scaled_drop = sensitivity * relative_drop
+            gate = (1.0 - scaled_drop).clamp(min=floor, max=1.0)
+        return (gate.detach(), clean_conf, adv_conf, clean_positive,
+                adv_positive, raw_drop.detach(), excess_drop.detach(),
+                relative_drop.detach())
 
     def _forward_cdfkd_advsp(self, images, img_metas, targets):
         config = self.cdfkd_config
@@ -736,9 +745,14 @@ class ModuleSet(nn.Module):
         adv_positive_rois = 0
         if config.get('detection_benefit_gate', False):
             (detection_gate, clean_gt_conf, adv_gt_conf,
-             clean_positive_rois, adv_positive_rois) = (
+             clean_positive_rois, adv_positive_rois, raw_detection_drop,
+             excess_detection_drop, relative_detection_drop) = (
                 self._cdfkd_detection_benefit_gate(clean, adversarial)
             )
+        else:
+            raw_detection_drop = clean[1].new_zeros(())
+            excess_detection_drop = clean[1].new_zeros(())
+            relative_detection_drop = clean[1].new_zeros(())
         effective_mu = mu * detection_gate
         advsp_diagnostics = {
             'factors': factor_diagnostics,
@@ -753,6 +767,9 @@ class ModuleSet(nn.Module):
             'clean_positive_rois': clean_positive_rois,
             'adv_positive_rois': adv_positive_rois,
             'effective_mu': effective_mu.detach(),
+            'raw_detection_drop': raw_detection_drop,
+            'excess_detection_drop': excess_detection_drop,
+            'relative_detection_drop': relative_detection_drop,
         }
         rpn_losses = {
             key: clean[2][key] + effective_mu * adversarial[2][key]

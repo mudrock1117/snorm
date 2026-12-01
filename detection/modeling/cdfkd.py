@@ -67,6 +67,7 @@ for _advsp_name, _advsp_mode in {
     'feature_advsp_e2_consistency_strong': dict(random_only=False, csg=True, tsg=True, scg=True, object_protect=False, e2_joint=True, e2_consistency=True, adapter_anchor=True, e2_consistency_weight=1.0, adapter_anchor_weight=0.05),
     'feature_advsp_object_feature': dict(random_only=False, csg=True, tsg=True, scg=True, object_protect=False, e2_joint=True, object_feature_consistency=True, adapter_anchor=True, object_feature_consistency_weight=0.1, adapter_anchor_weight=0.05),
     'feature_advsp_detection_gate': dict(random_only=False, csg=True, tsg=True, scg=True, object_protect=False, e2_joint=True, detection_benefit_gate=True, adapter_anchor=True, adapter_anchor_weight=0.05, detection_gate_floor=0.25, detection_gate_margin=0.05),
+    'feature_advsp_detection_gate_v2': dict(random_only=False, csg=True, tsg=True, scg=True, object_protect=False, e2_joint=True, detection_benefit_gate=True, adapter_anchor=True, adapter_anchor_weight=0.05, detection_gate_floor=0.25, detection_gate_margin=0.02, detection_gate_sensitivity=4.0),
     'feature_advsp_no_phase': dict(random_only=False, csg=True, tsg=True, scg=False, object_protect=False),
     'feature_advsp_color': dict(random_only=False, csg=True, tsg=False, scg=False, object_protect=False),
     'feature_advsp_texture': dict(random_only=False, csg=False, tsg=True, scg=False, object_protect=False),
@@ -89,6 +90,7 @@ for _advsp_name, _advsp_mode in {
         detection_benefit_gate=bool(_advsp_mode.get('detection_benefit_gate', False)),
         detection_gate_floor=float(_advsp_mode.get('detection_gate_floor', 0.25)),
         detection_gate_margin=float(_advsp_mode.get('detection_gate_margin', 0.05)),
+        detection_gate_sensitivity=float(_advsp_mode.get('detection_gate_sensitivity', 1.0)),
         e2_consistency_weight=float(_advsp_mode.get('e2_consistency_weight', 0.1)),
         object_feature_consistency_weight=float(_advsp_mode.get('object_feature_consistency_weight', 0.1)),
         adapter_anchor_weight=float(_advsp_mode.get('adapter_anchor_weight', 0.01)),
@@ -166,6 +168,7 @@ def resolve_cdfkd_config(environ=None):
         'adapter_anchor_weight': float(env.get('SNORM_CDFKD_ADAPTER_ANCHOR_W', config.get('adapter_anchor_weight', 0.01))),
         'detection_gate_floor': float(env.get('SNORM_CDFKD_DETECTION_GATE_FLOOR', config.get('detection_gate_floor', 0.25))),
         'detection_gate_margin': float(env.get('SNORM_CDFKD_DETECTION_GATE_MARGIN', config.get('detection_gate_margin', 0.05))),
+        'detection_gate_sensitivity': float(env.get('SNORM_CDFKD_DETECTION_GATE_SENSITIVITY', config.get('detection_gate_sensitivity', 1.0))),
     })
     # Validate explicit contamination before the generic AdvSP normalization
     # below forces legacy mechanisms off. Otherwise a bad gated launch would
@@ -237,6 +240,8 @@ def resolve_cdfkd_config(environ=None):
         raise ValueError('Detection gate floor must satisfy 0 < floor <= 1')
     if config['detection_gate_margin'] < 0.0:
         raise ValueError('Detection gate margin must be non-negative')
+    if config['detection_gate_sensitivity'] <= 0.0:
+        raise ValueError('Detection gate sensitivity must be positive')
     for key in ('e2_anchor_weight', 'e2_consistency_weight',
                 'object_feature_consistency_weight', 'adapter_anchor_weight'):
         if config[key] < 0.0:
