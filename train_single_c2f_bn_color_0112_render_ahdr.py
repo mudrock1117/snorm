@@ -1585,8 +1585,6 @@ def main(det_cfg, args):
             raise ValueError(
                 'SNORM_STEP6_ORACLE_SCORE_THRESHOLD must be in [0, 1]'
             )
-        # Reuse Utility Audit candidate capture and side detector passes.
-        os.environ['SNORM_STEP6_UTILITY_AUDIT'] = '1'
         os.environ['_SNORM_STEP6_ORACLE_AUDIT_ALLOWED'] = '1'
     else:
         os.environ.pop('_SNORM_STEP6_ORACLE_AUDIT_ALLOWED', None)
@@ -1622,9 +1620,13 @@ def main(det_cfg, args):
                 'SNORM_STEP6_UTILITY_AUDIT requires single-process '
                 'evaluation for one deterministic CSV'
             )
-        os.environ['_SNORM_STEP6_UTILITY_AUDIT_ALLOWED'] = '1'
+    _step6_candidate_audit = bool(
+        _step6_utility_audit or _step6_oracle_audit
+    )
+    if _step6_candidate_audit:
+        os.environ['_SNORM_STEP6_CANDIDATE_AUDIT_ALLOWED'] = '1'
     else:
-        os.environ.pop('_SNORM_STEP6_UTILITY_AUDIT_ALLOWED', None)
+        os.environ.pop('_SNORM_STEP6_CANDIDATE_AUDIT_ALLOWED', None)
     print('----num_workers:', det_cfg.DATALOADER.NUM_WORKERS)
     
     # 只在非测试模式下加载训练数据
