@@ -976,6 +976,14 @@ class SNorm(nn.Module):
             _adaptive_steps_log = int(os.environ.get(
                 'SNORM_ADAPTIVE_STEPS_LOG', '0'
             ))
+            try:
+                _step6_utility_audit = int(os.environ.get(
+                    'SNORM_STEP6_UTILITY_AUDIT', '0'
+                ))
+            except ValueError:
+                raise ValueError(
+                    'SNORM_STEP6_UTILITY_AUDIT must be 0 or 1'
+                )
             if _inference_ablation_steps not in range(7):
                 raise ValueError(
                     'SNORM_INFERENCE_STEP_ABLATION must be one of '
@@ -992,6 +1000,33 @@ class SNorm(nn.Module):
                     'SNORM_ADAPTIVE_STEPS_LOG must be 0 or 1, got %s'
                     % _adaptive_steps_log
                 )
+            if _step6_utility_audit not in (0, 1):
+                raise ValueError(
+                    'SNORM_STEP6_UTILITY_AUDIT must be 0 or 1, got %s'
+                    % _step6_utility_audit
+                )
+            if _step6_utility_audit:
+                if (self.training or _ablation != 'full'
+                        or os.environ.get(
+                            '_SNORM_STEP6_UTILITY_AUDIT_ALLOWED', '0') != '1'):
+                    raise RuntimeError(
+                        'SNORM_STEP6_UTILITY_AUDIT is allowed only by the '
+                        'explicit --test-only full-AHDR evaluation path'
+                    )
+                if _inference_ablation_steps != 0:
+                    raise RuntimeError(
+                        'SNORM_STEP6_UTILITY_AUDIT cannot be combined with '
+                        'SNORM_INFERENCE_STEP_ABLATION'
+                    )
+                if _adaptive_steps_v1:
+                    raise RuntimeError(
+                        'SNORM_STEP6_UTILITY_AUDIT currently audits Official '
+                        'E2 only; disable SNORM_ADAPTIVE_STEPS_V1'
+                    )
+                if _normal_steps < 6:
+                    raise RuntimeError(
+                        'SNORM_STEP6_UTILITY_AUDIT requires SNORM_STEPS >= 6'
+                    )
             if _adaptive_steps_v1 and _inference_ablation_steps != 0:
                 raise RuntimeError(
                     'SNORM_ADAPTIVE_STEPS_V1 and '
@@ -1062,6 +1097,11 @@ class SNorm(nn.Module):
                 _previous = save_im0 if (_diag is not None or _inference_audit) else None
                 _raw_render = self._legacy_render_tensor(feats_mem[0], save_im0, feats_mem[1])
                 output = _raw_render * _res_w + save_im0 * (1 - _res_w)
+                _step6_utility_step1 = (
+                    output.detach() if _step6_utility_audit else None
+                )
+                _step6_utility_step5 = None
+                _step6_utility_step6 = None
                 _adaptive_step1_output = None
                 _adaptive_d1 = None
                 _adaptive_continue_mask = None
@@ -1161,6 +1201,8 @@ class SNorm(nn.Module):
                     _previous = output if (_diag is not None or _inference_audit) else None
                     _raw_render = self._legacy_render_tensor(feats_mem[4], output, feats_mem[3])
                     output = _raw_render * _res_w + save_im0 * (1 - _res_w)
+                    if _step6_utility_audit:
+                        _step6_utility_step5 = output.detach()
                     if _inference_audit:
                         self._record_inference_audit(
                             _audit_sample_ids, 5, save_im0, _raw_render,
@@ -1199,6 +1241,8 @@ class SNorm(nn.Module):
                     output = _raw_render * _res_w + save_im0 * (1 - _res_w)
                     _output_before_structure = output if _inference_audit else None
                     output = self._apply_structure_guidance(save_im0, output)
+                    if _step6_utility_audit:
+                        _step6_utility_step6 = output.detach()
                     if _inference_audit:
                         self._record_inference_audit(
                             _audit_sample_ids, 6, save_im0, _raw_render,
@@ -1263,6 +1307,25 @@ class SNorm(nn.Module):
 
             output = self.norm_forward(output)
             output_dict = {'feature_dict': feats_mem, 'weight_dict': [None]}
+            if _step6_utility_audit:
+                if (_step6_utility_step1 is None
+                        or _step6_utility_step5 is None
+                        or _step6_utility_step6 is None):
+                    raise RuntimeError(
+                        'Step6 utility candidates were not all produced'
+                    )
+                # ModuleSet applies back_norm_w_snorm to this representation.
+                # Applying norm_forward here exactly matches fixed-step
+                # ablations 1, 5 and 6 at their detector boundary.
+                output_dict['step6_utility_step1'] = self.norm_forward(
+                    _step6_utility_step1
+                ).detach()
+                output_dict['step6_utility_step5'] = self.norm_forward(
+                    _step6_utility_step5
+                ).detach()
+                output_dict['step6_utility_step6'] = self.norm_forward(
+                    _step6_utility_step6
+                ).detach()
             if '_raw_render' in locals():
                 output_dict['selective_base'] = self.norm_forward(save_im0)
                 output_dict['selective_restored'] = self.norm_forward(_raw_render)

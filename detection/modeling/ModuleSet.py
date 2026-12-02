@@ -18,6 +18,7 @@ from .rpn import RPN
 import cv2
 import math
 import copy
+import csv
 from contextlib import contextmanager
 
 #from detection.modeling.contrastive.GraphContrast import GraphContrastive
@@ -452,6 +453,145 @@ class ModuleSet(nn.Module):
 
         #x = self.backbone_2n(x)
         return x
+
+    @staticmethod
+    def _step6_utility_image_id(img_meta):
+        img_info = img_meta.get('img_info', {})
+        image_id = img_info.get('id')
+        if image_id is None:
+            image_id = img_info.get('file_name')
+        if image_id is None:
+            raise RuntimeError(
+                'Step6 utility audit requires img_info.id or file_name; '
+                'a SNorm forward counter is not a valid image identifier'
+            )
+        return str(image_id)
+
+    @staticmethod
+    def _step6_utility_detection_stats(detection):
+        scores = detection.get('scores')
+        if scores is None:
+            raise RuntimeError(
+                'Step6 utility audit requires detector scores'
+            )
+        scores = scores.detach().float().reshape(-1)
+        count = int(scores.numel())
+        if count == 0:
+            return {
+                'num_detections': 0,
+                'mean_score': 0.0,
+                'max_score': 0.0,
+                'topk_mean_score': 0.0,
+                'score_entropy': 0.0,
+            }
+        topk = min(5, count)
+        score_sum = scores.sum()
+        if float(score_sum.item()) > 0.0:
+            probabilities = scores / score_sum
+            entropy = -(
+                probabilities * probabilities.clamp(min=1e-12).log()
+            ).sum()
+            entropy_value = float(entropy.item())
+        else:
+            entropy_value = 0.0
+        return {
+            'num_detections': count,
+            'mean_score': float(scores.mean().item()),
+            'max_score': float(scores.max().item()),
+            'topk_mean_score': float(
+                torch.topk(scores, topk)[0].mean().item()
+            ),
+            'score_entropy': entropy_value,
+        }
+
+    def _write_step6_utility_rows(self, rows):
+        audit_dir = os.environ.get(
+            'SNORM_STEP6_UTILITY_AUDIT_DIR',
+            './debug/snorm_step6_utility_audit'
+        )
+        os.makedirs(audit_dir, exist_ok=True)
+        path = os.path.join(audit_dir, 'step6_utility.csv')
+        fieldnames = [
+            'image_id', 'candidate_step', 'num_detections',
+            'mean_score', 'max_score', 'topk_mean_score',
+            'score_entropy',
+        ]
+        write_header = not os.path.exists(path) or os.path.getsize(path) == 0
+        with open(path, 'a', newline='') as stream:
+            writer = csv.DictWriter(stream, fieldnames=fieldnames)
+            if write_header:
+                writer.writeheader()
+            writer.writerows(rows)
+
+    def _run_step6_utility_audit(
+            self, images, img_metas, targets, candidate_dict):
+        if self.training:
+            raise RuntimeError(
+                'Step6 utility audit cannot run while ModuleSet is training'
+            )
+        world_size = int(os.environ.get('WORLD_SIZE', '1'))
+        if world_size != 1:
+            raise RuntimeError(
+                'Step6 utility audit CSV currently requires single-process '
+                'evaluation to avoid partial or concurrent logs'
+            )
+        candidate_keys = (
+            (1, 'step6_utility_step1'),
+            (5, 'step6_utility_step5'),
+            (6, 'step6_utility_step6'),
+        )
+        missing = [
+            key for _, key in candidate_keys if key not in candidate_dict
+        ]
+        if missing:
+            raise RuntimeError(
+                'Step6 utility audit candidates missing: %s' % missing
+            )
+        image_ids = [
+            self._step6_utility_image_id(meta) for meta in img_metas
+        ]
+        rows = []
+        with torch.no_grad():
+            for candidate_step, key in candidate_keys:
+                # Pop candidates as they are consumed. Detector graphs are
+                # never retained and the official prediction remains separate.
+                candidate = candidate_dict.pop(key).detach()
+                if self.cdfkd_adapter is not None:
+                    candidate = self.cdfkd_adapter(candidate).detach()
+                candidate_feature = self.back_norm_w_snorm(candidate)
+                if self.cdfkd_feature_adapter is not None:
+                    candidate_feature = self.cdfkd_feature_adapter(
+                        candidate_feature
+                    )
+                candidate_feature = candidate_feature.detach()
+                candidate_proposals, _, _, _ = self.rpn_norm(
+                    images, candidate_feature, img_metas, targets
+                )
+                candidate_dets, _, _, _, _, _, _, _, _ = (
+                    self.box_head_norm(
+                        candidate_feature, candidate_proposals,
+                        img_metas, targets
+                    )
+                )
+                if len(candidate_dets) != len(image_ids):
+                    raise RuntimeError(
+                        'Step6 utility detector batch does not match img_metas'
+                    )
+                for image_id, detection in zip(
+                        image_ids, candidate_dets):
+                    row = {
+                        'image_id': image_id,
+                        'candidate_step': candidate_step,
+                    }
+                    row.update(
+                        self._step6_utility_detection_stats(detection)
+                    )
+                    rows.append(row)
+                del candidate
+                del candidate_feature
+                del candidate_proposals
+                del candidate_dets
+        self._write_step6_utility_rows(rows)
 
     def _cdfkd_advsp_detect(self, rendered, img_metas, targets):
         image = (self.cdfkd_adapter(rendered)
@@ -1039,6 +1179,12 @@ class ModuleSet(nn.Module):
             proposals_w, rpn_losses_w, _, _ = self.rpn_norm(images, features_w, img_metas, targets)
             dets_w, box_losses_w, _, _, _, _, _, obj_dets, _ = self.box_head_norm(features_w, proposals_w, img_metas, targets)
             dets_bb = None
+            if os.environ.get('SNORM_STEP6_UTILITY_AUDIT', '0') == '1':
+                # Side detector passes are diagnostic only. The already
+                # computed dets_w remains the sole official evaluator input.
+                self._run_step6_utility_audit(
+                    images, img_metas, targets, feat_dict
+                )
 
             '''
             if update_norm_p:

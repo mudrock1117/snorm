@@ -1542,6 +1542,41 @@ def main(det_cfg, args):
         os.environ['_SNORM_INFERENCE_STEP_ABLATION_ALLOWED'] = '1'
     else:
         os.environ.pop('_SNORM_INFERENCE_STEP_ABLATION_ALLOWED', None)
+    try:
+        _step6_utility_audit = int(os.environ.get(
+            'SNORM_STEP6_UTILITY_AUDIT', '0'
+        ))
+    except ValueError:
+        raise ValueError('SNORM_STEP6_UTILITY_AUDIT must be 0 or 1')
+    if _step6_utility_audit not in (0, 1):
+        raise ValueError(
+            'SNORM_STEP6_UTILITY_AUDIT must be 0 or 1, got %s'
+            % _step6_utility_audit
+        )
+    if _step6_utility_audit:
+        if not args.test_only:
+            raise RuntimeError(
+                'SNORM_STEP6_UTILITY_AUDIT is diagnostic-only and requires '
+                '--test-only'
+            )
+        if _inference_ablation_steps != 0:
+            raise RuntimeError(
+                'SNORM_STEP6_UTILITY_AUDIT cannot be combined with '
+                'SNORM_INFERENCE_STEP_ABLATION'
+            )
+        if _adaptive_steps_v1:
+            raise RuntimeError(
+                'SNORM_STEP6_UTILITY_AUDIT currently audits Official E2 '
+                'only; disable SNORM_ADAPTIVE_STEPS_V1'
+            )
+        if dist_utils.get_world_size() != 1:
+            raise RuntimeError(
+                'SNORM_STEP6_UTILITY_AUDIT requires single-process '
+                'evaluation for one deterministic CSV'
+            )
+        os.environ['_SNORM_STEP6_UTILITY_AUDIT_ALLOWED'] = '1'
+    else:
+        os.environ.pop('_SNORM_STEP6_UTILITY_AUDIT_ALLOWED', None)
     print('----num_workers:', det_cfg.DATALOADER.NUM_WORKERS)
     
     # 只在非测试模式下加载训练数据
