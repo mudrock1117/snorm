@@ -1509,6 +1509,30 @@ def main(det_cfg, args):
             '{0,1,2,3,4,5,6}, got %s'
             % _inference_ablation_steps
         )
+    try:
+        _adaptive_steps_v1 = int(os.environ.get(
+            'SNORM_ADAPTIVE_STEPS_V1', '0'
+        ))
+    except ValueError:
+        raise ValueError('SNORM_ADAPTIVE_STEPS_V1 must be 0 or 1')
+    if _adaptive_steps_v1 not in (0, 1):
+        raise ValueError(
+            'SNORM_ADAPTIVE_STEPS_V1 must be 0 or 1, got %s'
+            % _adaptive_steps_v1
+        )
+    if _adaptive_steps_v1 and _inference_ablation_steps != 0:
+        raise RuntimeError(
+            'SNORM_ADAPTIVE_STEPS_V1 and '
+            'SNORM_INFERENCE_STEP_ABLATION are mutually exclusive'
+        )
+    if _adaptive_steps_v1:
+        if not args.test_only:
+            raise RuntimeError(
+                'SNORM_ADAPTIVE_STEPS_V1 is allowed only with --test-only'
+            )
+        os.environ['_SNORM_ADAPTIVE_STEPS_V1_ALLOWED'] = '1'
+    else:
+        os.environ.pop('_SNORM_ADAPTIVE_STEPS_V1_ALLOWED', None)
     if _inference_ablation_steps != 0:
         if not args.test_only:
             raise RuntimeError(

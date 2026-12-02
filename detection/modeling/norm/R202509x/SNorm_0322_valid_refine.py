@@ -245,6 +245,7 @@ class SNorm(nn.Module):
         self._diag_enabled = os.environ.get('SNORM_DIAG', '0') == '1'
         self._diag_call_index = 0
         self._inference_audit_call_index = 0
+        self._adaptive_steps_log_call_index = 0
         self._c2_enabled = False
         self._c2_cue_type = 'high_frequency_residual'
         self._c2_strength = 0.20
@@ -419,6 +420,54 @@ class SNorm(nn.Module):
                     ','.join('%.10g' % float(value) for value in values),
                 )
             )
+        append_fd = os.open(csv_path, os.O_WRONLY | os.O_APPEND)
+        try:
+            os.write(append_fd, ''.join(rows).encode('utf-8'))
+        finally:
+            os.close(append_fd)
+
+    def _next_adaptive_steps_log_ids(self, batch_size):
+        """Allocate rank-qualified IDs independently from inference audit."""
+        start = self._adaptive_steps_log_call_index
+        self._adaptive_steps_log_call_index += int(batch_size)
+        rank = os.environ.get('RANK', '0')
+        if rank == '0':
+            return ['sample_%06d' % (start + index)
+                    for index in range(int(batch_size))]
+        return ['sample_r%s_%06d' % (rank, start + index)
+                for index in range(int(batch_size))]
+
+    def _record_adaptive_steps_v1(self, sample_ids, d1, threshold,
+                                  continue_mask):
+        """Append detached scalar routing decisions to a process-safe CSV."""
+        d1_values = d1.detach().cpu().tolist()
+        continue_values = continue_mask.detach().cpu().tolist()
+        log_dir = os.environ.get(
+            'SNORM_ADAPTIVE_STEPS_LOG_DIR',
+            './debug/snorm_adaptive_steps_v1',
+        )
+        os.makedirs(log_dir, exist_ok=True)
+        csv_path = os.path.join(log_dir, 'adaptive_steps_v1.csv')
+        header = 'sample_id,d1,threshold,selected_step\n'
+        try:
+            header_fd = os.open(
+                csv_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL
+            )
+            try:
+                os.write(header_fd, header.encode('utf-8'))
+            finally:
+                os.close(header_fd)
+        except OSError as error:
+            if error.errno != errno.EEXIST:
+                raise
+
+        rows = []
+        for index, sample_id in enumerate(sample_ids):
+            selected_step = 5 if bool(continue_values[index]) else 1
+            rows.append('%s,%.10g,%.10g,%d\n' % (
+                sample_id, float(d1_values[index]), float(threshold),
+                selected_step,
+            ))
         append_fd = os.open(csv_path, os.O_WRONLY | os.O_APPEND)
         try:
             os.write(append_fd, ''.join(rows).encode('utf-8'))
@@ -921,13 +970,42 @@ class SNorm(nn.Module):
             _inference_ablation_steps = int(os.environ.get(
                 'SNORM_INFERENCE_STEP_ABLATION', '0'
             ))
+            _adaptive_steps_v1 = int(os.environ.get(
+                'SNORM_ADAPTIVE_STEPS_V1', '0'
+            ))
+            _adaptive_steps_log = int(os.environ.get(
+                'SNORM_ADAPTIVE_STEPS_LOG', '0'
+            ))
             if _inference_ablation_steps not in range(7):
                 raise ValueError(
                     'SNORM_INFERENCE_STEP_ABLATION must be one of '
                     '{0,1,2,3,4,5,6}, got %s'
                     % _inference_ablation_steps
                 )
-            if _inference_ablation_steps != 0:
+            if _adaptive_steps_v1 not in (0, 1):
+                raise ValueError(
+                    'SNORM_ADAPTIVE_STEPS_V1 must be 0 or 1, got %s'
+                    % _adaptive_steps_v1
+                )
+            if _adaptive_steps_log not in (0, 1):
+                raise ValueError(
+                    'SNORM_ADAPTIVE_STEPS_LOG must be 0 or 1, got %s'
+                    % _adaptive_steps_log
+                )
+            if _adaptive_steps_v1 and _inference_ablation_steps != 0:
+                raise RuntimeError(
+                    'SNORM_ADAPTIVE_STEPS_V1 and '
+                    'SNORM_INFERENCE_STEP_ABLATION are mutually exclusive'
+                )
+            if _adaptive_steps_v1:
+                if (self.training or _ablation != 'full' or os.environ.get(
+                        '_SNORM_ADAPTIVE_STEPS_V1_ALLOWED', '0') != '1'):
+                    raise RuntimeError(
+                        'SNORM_ADAPTIVE_STEPS_V1 is allowed only by the '
+                        'explicit --test-only full-AHDR evaluation path'
+                    )
+                _steps = 5
+            elif _inference_ablation_steps != 0:
                 if self.training or os.environ.get(
                         '_SNORM_INFERENCE_STEP_ABLATION_ALLOWED', '0') != '1':
                     raise RuntimeError(
@@ -984,6 +1062,37 @@ class SNorm(nn.Module):
                 _previous = save_im0 if (_diag is not None or _inference_audit) else None
                 _raw_render = self._legacy_render_tensor(feats_mem[0], save_im0, feats_mem[1])
                 output = _raw_render * _res_w + save_im0 * (1 - _res_w)
+                _adaptive_step1_output = None
+                _adaptive_d1 = None
+                _adaptive_continue_mask = None
+                _adaptive_threshold = None
+                _adaptive_log_sample_ids = None
+                if _adaptive_steps_v1:
+                    _adaptive_step1_output = output
+                    _adaptive_threshold = float(os.environ.get(
+                        'SNORM_ADAPTIVE_STEPS_THRESHOLD', '0.10'
+                    ))
+                    with torch.no_grad():
+                        _adaptive_output_d = output.detach()
+                        _adaptive_base_d = save_im0.detach()
+                        _adaptive_reduce_dims = tuple(
+                            range(1, _adaptive_output_d.dim())
+                        )
+                        _adaptive_d1 = (
+                            (_adaptive_output_d - _adaptive_base_d).abs().mean(
+                                dim=_adaptive_reduce_dims
+                            )
+                            / (_adaptive_base_d.abs().mean(
+                                dim=_adaptive_reduce_dims
+                            ) + 1e-6)
+                        ).detach()
+                        _adaptive_continue_mask = (
+                            _adaptive_d1 >= _adaptive_threshold
+                        ).detach()
+                    if _adaptive_steps_log:
+                        _adaptive_log_sample_ids = (
+                            self._next_adaptive_steps_log_ids(save_im0.size(0))
+                        )
                 if _inference_audit:
                     self._record_inference_audit(
                         _audit_sample_ids, 1, save_im0, _raw_render,
@@ -1064,6 +1173,20 @@ class SNorm(nn.Module):
                     if _do_debug:
                         _all_steps[5] = output.clone()
                         _all_refs[5] = feats_mem[4].clone()
+
+                if _adaptive_steps_v1:
+                    _adaptive_mask_view = _adaptive_continue_mask.view(
+                        _adaptive_continue_mask.size(0),
+                        *([1] * (output.dim() - 1))
+                    )
+                    output = torch.where(
+                        _adaptive_mask_view, output, _adaptive_step1_output
+                    )
+                    if _adaptive_steps_log:
+                        self._record_adaptive_steps_v1(
+                            _adaptive_log_sample_ids, _adaptive_d1,
+                            _adaptive_threshold, _adaptive_continue_mask,
+                        )
 
                 if _steps >= 6:
                     _step6_src = os.environ.get('SNORM_STEP6_SRC', '5')
