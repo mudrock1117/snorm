@@ -504,6 +504,120 @@ class ModuleSet(nn.Module):
             'score_entropy': entropy_value,
         }
 
+    @staticmethod
+    def _step6_oracle_match(detection, target, iou_threshold,
+                            score_threshold):
+        """Class-aware score-ordered one-to-one matching in resized space."""
+        boxes = detection['boxes'].detach().float()
+        labels = detection['labels'].detach().long()
+        scores = detection['scores'].detach().float()
+        keep = scores >= float(score_threshold)
+        boxes, labels, scores = boxes[keep], labels[keep], scores[keep]
+        gt_boxes = target['boxes'].detach().to(boxes.device).float()
+        gt_labels = target['labels'].detach().to(labels.device).long()
+        num_predictions = int(scores.numel())
+        num_gt = int(gt_labels.numel())
+        if num_gt == 0:
+            empty_predictions = num_predictions == 0
+            return {
+                'tp': 0, 'fp': num_predictions, 'fn': 0,
+                'precision': 1.0 if empty_predictions else 0.0,
+                'recall': 1.0, 'f1': 1.0 if empty_predictions else 0.0,
+                'matched_iou_mean': 0.0, 'matched_score_mean': 0.0,
+                'num_gt': 0, 'num_predictions_used': num_predictions,
+                'oracle_f1': 1.0 if empty_predictions else 0.0,
+                'oracle_jaccard': 1.0 if empty_predictions else 0.0,
+            }
+        matched_gt, matched_ious, matched_scores = set(), [], []
+        for pred_index_tensor in torch.argsort(scores, descending=True):
+            pred_index = int(pred_index_tensor.item())
+            eligible = [
+                index for index in range(num_gt)
+                if index not in matched_gt
+                and int(gt_labels[index].item()) == int(labels[pred_index].item())
+            ]
+            if not eligible:
+                continue
+            candidate_gt = gt_boxes[eligible]
+            pred_box = boxes[pred_index].view(1, 4)
+            lt = torch.max(pred_box[:, :2], candidate_gt[:, :2])
+            rb = torch.min(pred_box[:, 2:], candidate_gt[:, 2:])
+            wh = (rb - lt).clamp(min=0)
+            intersection = wh[:, 0] * wh[:, 1]
+            pred_area = ((pred_box[:, 2] - pred_box[:, 0]).clamp(min=0)
+                         * (pred_box[:, 3] - pred_box[:, 1]).clamp(min=0))
+            gt_area = ((candidate_gt[:, 2] - candidate_gt[:, 0]).clamp(min=0)
+                       * (candidate_gt[:, 3] - candidate_gt[:, 1]).clamp(min=0))
+            ious = intersection / (
+                pred_area + gt_area - intersection
+            ).clamp(min=1e-12)
+            best_iou, best_offset = ious.max(dim=0)
+            if float(best_iou.item()) >= float(iou_threshold):
+                matched_gt.add(eligible[int(best_offset.item())])
+                matched_ious.append(float(best_iou.item()))
+                matched_scores.append(float(scores[pred_index].item()))
+        tp = len(matched_gt)
+        fp, fn = num_predictions - tp, num_gt - tp
+        eps = 1e-12
+        precision = float(tp) / (float(tp + fp) + eps)
+        recall = float(tp) / (float(tp + fn) + eps)
+        f1 = 2.0 * precision * recall / (precision + recall + eps)
+        jaccard = float(tp) / (float(tp + fp + fn) + eps)
+        return {
+            'tp': tp, 'fp': fp, 'fn': fn, 'precision': precision,
+            'recall': recall, 'f1': f1,
+            'matched_iou_mean': (sum(matched_ious) / float(tp)
+                                 if tp else 0.0),
+            'matched_score_mean': (sum(matched_scores) / float(tp)
+                                   if tp else 0.0),
+            'num_gt': num_gt, 'num_predictions_used': num_predictions,
+            'oracle_f1': f1, 'oracle_jaccard': jaccard,
+        }
+
+    @staticmethod
+    def _write_step6_oracle_csv(path, fieldnames, rows):
+        if not rows:
+            return
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        write_header = not os.path.exists(path) or os.path.getsize(path) == 0
+        with open(path, 'a', newline='') as stream:
+            writer = csv.DictWriter(stream, fieldnames=fieldnames)
+            if write_header:
+                writer.writeheader()
+            writer.writerows(rows)
+
+    def _write_step6_oracle_rows(self, candidate_rows, winner_rows):
+        audit_dir = os.environ.get(
+            'SNORM_STEP6_ORACLE_AUDIT_DIR',
+            './debug/snorm_step6_oracle_audit'
+        )
+        self._write_step6_oracle_csv(
+            os.path.join(audit_dir, 'step6_oracle.csv'),
+            ['evaluation_index', 'image_id', 'candidate_step', 'tp', 'fp',
+             'fn', 'precision', 'recall', 'f1', 'matched_iou_mean',
+             'matched_score_mean', 'num_gt', 'num_predictions_used',
+             'iou_threshold', 'score_threshold', 'oracle_f1',
+             'oracle_jaccard'],
+            candidate_rows,
+        )
+        self._write_step6_oracle_csv(
+            os.path.join(audit_dir, 'step6_oracle_winner.csv'),
+            ['evaluation_index', 'image_id', 'step1_f1', 'step5_f1',
+             'step6_f1', 'step1_jaccard', 'step5_jaccard',
+             'step6_jaccard', 'best_step_f1', 'best_step_jaccard',
+             'step6_minus_step1_f1', 'step6_minus_step5_f1',
+             'step5_minus_step1_f1', 'step6_minus_step1_jaccard',
+             'step6_minus_step5_jaccard', 'step5_minus_step1_jaccard',
+             'step1_mean_score', 'step5_mean_score', 'step6_mean_score',
+             'step1_topk_mean_score', 'step5_topk_mean_score',
+             'step6_topk_mean_score', 'step1_max_score', 'step5_max_score',
+             'step6_max_score', 'step1_score_entropy',
+             'step5_score_entropy', 'step6_score_entropy',
+             'delta_topk_6_5', 'delta_topk_6_1', 'delta_mean_6_5',
+             'delta_mean_6_1'],
+            winner_rows,
+        )
+
     def _write_step6_utility_rows(self, rows):
         audit_dir = os.environ.get(
             'SNORM_STEP6_UTILITY_AUDIT_DIR',
@@ -524,74 +638,115 @@ class ModuleSet(nn.Module):
             writer.writerows(rows)
 
     def _run_step6_utility_audit(
-            self, images, img_metas, targets, candidate_dict):
+            self, images, img_metas, targets, candidate_dict,
+            utility_enabled=True, oracle_enabled=False):
         if self.training:
-            raise RuntimeError(
-                'Step6 utility audit cannot run while ModuleSet is training'
-            )
-        world_size = int(os.environ.get('WORLD_SIZE', '1'))
-        if world_size != 1:
-            raise RuntimeError(
-                'Step6 utility audit CSV currently requires single-process '
-                'evaluation to avoid partial or concurrent logs'
-            )
+            raise RuntimeError('Step6 audit cannot run while training')
+        if int(os.environ.get('WORLD_SIZE', '1')) != 1:
+            raise RuntimeError('Step6 audit requires single-process evaluation')
         candidate_keys = (
             (1, 'step6_utility_step1'),
             (5, 'step6_utility_step5'),
             (6, 'step6_utility_step6'),
         )
-        missing = [
-            key for _, key in candidate_keys if key not in candidate_dict
-        ]
+        missing = [key for _, key in candidate_keys
+                   if key not in candidate_dict]
         if missing:
-            raise RuntimeError(
-                'Step6 utility audit candidates missing: %s' % missing
-            )
-        image_ids = [
-            self._step6_utility_image_id(meta) for meta in img_metas
-        ]
-        rows = []
+            raise RuntimeError('Step6 audit candidates missing: %s' % missing)
+        if len(targets) != len(img_metas):
+            raise RuntimeError('Step6 oracle targets do not match img_metas')
+        image_ids = [self._step6_utility_image_id(meta) for meta in img_metas]
+        start_index = getattr(self, '_step6_oracle_evaluation_index', 0)
+        evaluation_indices = [start_index + index
+                              for index in range(len(image_ids))]
+        self._step6_oracle_evaluation_index = start_index + len(image_ids)
+        iou_threshold = float(os.environ.get(
+            'SNORM_STEP6_ORACLE_IOU', '0.5'))
+        score_threshold = float(os.environ.get(
+            'SNORM_STEP6_ORACLE_SCORE_THRESHOLD', '0.05'))
+        utility_rows, oracle_rows = [], []
+        per_image = [{} for _ in image_ids]
         with torch.no_grad():
             for candidate_step, key in candidate_keys:
-                # Pop candidates as they are consumed. Detector graphs are
-                # never retained and the official prediction remains separate.
                 candidate = candidate_dict.pop(key).detach()
                 if self.cdfkd_adapter is not None:
                     candidate = self.cdfkd_adapter(candidate).detach()
                 candidate_feature = self.back_norm_w_snorm(candidate)
                 if self.cdfkd_feature_adapter is not None:
                     candidate_feature = self.cdfkd_feature_adapter(
-                        candidate_feature
-                    )
+                        candidate_feature)
                 candidate_feature = candidate_feature.detach()
                 candidate_proposals, _, _, _ = self.rpn_norm(
-                    images, candidate_feature, img_metas, targets
-                )
-                candidate_dets, _, _, _, _, _, _, _, _ = (
-                    self.box_head_norm(
-                        candidate_feature, candidate_proposals,
-                        img_metas, targets
-                    )
-                )
+                    images, candidate_feature, img_metas, targets)
+                candidate_dets, _, _, _, _, _, _, _, _ = self.box_head_norm(
+                    candidate_feature, candidate_proposals, img_metas, targets)
                 if len(candidate_dets) != len(image_ids):
-                    raise RuntimeError(
-                        'Step6 utility detector batch does not match img_metas'
-                    )
-                for image_id, detection in zip(
-                        image_ids, candidate_dets):
-                    row = {
-                        'image_id': image_id,
-                        'candidate_step': candidate_step,
-                    }
-                    row.update(
-                        self._step6_utility_detection_stats(detection)
-                    )
-                    rows.append(row)
-                del candidate
-                del candidate_feature
-                del candidate_proposals
+                    raise RuntimeError('Step6 detector batch mismatch')
+                for index, detection in enumerate(candidate_dets):
+                    confidence = self._step6_utility_detection_stats(detection)
+                    per_image[index][candidate_step] = {
+                        'confidence': confidence}
+                    if utility_enabled:
+                        row = {'image_id': image_ids[index],
+                               'candidate_step': candidate_step}
+                        row.update(confidence)
+                        utility_rows.append(row)
+                    if oracle_enabled:
+                        oracle = self._step6_oracle_match(
+                            detection, targets[index], iou_threshold,
+                            score_threshold)
+                        per_image[index][candidate_step]['oracle'] = oracle
+                        row = {
+                            'evaluation_index': evaluation_indices[index],
+                            'image_id': image_ids[index],
+                            'candidate_step': candidate_step,
+                            'iou_threshold': iou_threshold,
+                            'score_threshold': score_threshold,
+                        }
+                        row.update(oracle)
+                        oracle_rows.append(row)
+                del candidate, candidate_feature, candidate_proposals
                 del candidate_dets
-        self._write_step6_utility_rows(rows)
+        if utility_enabled:
+            self._write_step6_utility_rows(utility_rows)
+        if oracle_enabled:
+            winner_rows = []
+            for index, candidates in enumerate(per_image):
+                def best_step(metric):
+                    return max((1, 5, 6), key=lambda step: (
+                        candidates[step]['oracle'][metric], -step))
+                o1, o5, o6 = (candidates[step]['oracle']
+                               for step in (1, 5, 6))
+                c1, c5, c6 = (candidates[step]['confidence']
+                               for step in (1, 5, 6))
+                row = {
+                    'evaluation_index': evaluation_indices[index],
+                    'image_id': image_ids[index],
+                    'step1_f1': o1['oracle_f1'],
+                    'step5_f1': o5['oracle_f1'],
+                    'step6_f1': o6['oracle_f1'],
+                    'step1_jaccard': o1['oracle_jaccard'],
+                    'step5_jaccard': o5['oracle_jaccard'],
+                    'step6_jaccard': o6['oracle_jaccard'],
+                    'best_step_f1': best_step('oracle_f1'),
+                    'best_step_jaccard': best_step('oracle_jaccard'),
+                    'step6_minus_step1_f1': o6['oracle_f1'] - o1['oracle_f1'],
+                    'step6_minus_step5_f1': o6['oracle_f1'] - o5['oracle_f1'],
+                    'step5_minus_step1_f1': o5['oracle_f1'] - o1['oracle_f1'],
+                    'step6_minus_step1_jaccard': o6['oracle_jaccard'] - o1['oracle_jaccard'],
+                    'step6_minus_step5_jaccard': o6['oracle_jaccard'] - o5['oracle_jaccard'],
+                    'step5_minus_step1_jaccard': o5['oracle_jaccard'] - o1['oracle_jaccard'],
+                }
+                for step, confidence in ((1, c1), (5, c5), (6, c6)):
+                    for name in ('mean_score', 'topk_mean_score',
+                                 'max_score', 'score_entropy'):
+                        row['step%d_%s' % (step, name)] = confidence[name]
+                row['delta_topk_6_5'] = c6['topk_mean_score'] - c5['topk_mean_score']
+                row['delta_topk_6_1'] = c6['topk_mean_score'] - c1['topk_mean_score']
+                row['delta_mean_6_5'] = c6['mean_score'] - c5['mean_score']
+                row['delta_mean_6_1'] = c6['mean_score'] - c1['mean_score']
+                winner_rows.append(row)
+            self._write_step6_oracle_rows(oracle_rows, winner_rows)
 
     def _cdfkd_advsp_detect(self, rendered, img_metas, targets):
         image = (self.cdfkd_adapter(rendered)
@@ -1179,11 +1334,18 @@ class ModuleSet(nn.Module):
             proposals_w, rpn_losses_w, _, _ = self.rpn_norm(images, features_w, img_metas, targets)
             dets_w, box_losses_w, _, _, _, _, _, obj_dets, _ = self.box_head_norm(features_w, proposals_w, img_metas, targets)
             dets_bb = None
-            if os.environ.get('SNORM_STEP6_UTILITY_AUDIT', '0') == '1':
-                # Side detector passes are diagnostic only. The already
-                # computed dets_w remains the sole official evaluator input.
+            _utility_audit = (
+                os.environ.get('SNORM_STEP6_UTILITY_AUDIT', '0') == '1'
+            )
+            _oracle_audit = (
+                os.environ.get('SNORM_STEP6_ORACLE_AUDIT', '0') == '1'
+            )
+            if _utility_audit or _oracle_audit:
+                # One shared side pass; dets_w remains the sole evaluator input.
                 self._run_step6_utility_audit(
-                    images, img_metas, targets, feat_dict
+                    images, img_metas, targets, feat_dict,
+                    utility_enabled=_utility_audit,
+                    oracle_enabled=_oracle_audit,
                 )
 
             '''

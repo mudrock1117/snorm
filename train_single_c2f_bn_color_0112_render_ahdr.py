@@ -1543,6 +1543,54 @@ def main(det_cfg, args):
     else:
         os.environ.pop('_SNORM_INFERENCE_STEP_ABLATION_ALLOWED', None)
     try:
+        _step6_oracle_audit = int(os.environ.get(
+            'SNORM_STEP6_ORACLE_AUDIT', '0'
+        ))
+    except ValueError:
+        raise ValueError('SNORM_STEP6_ORACLE_AUDIT must be 0 or 1')
+    if _step6_oracle_audit not in (0, 1):
+        raise ValueError(
+            'SNORM_STEP6_ORACLE_AUDIT must be 0 or 1, got %s'
+            % _step6_oracle_audit
+        )
+    if _step6_oracle_audit:
+        if not args.test_only:
+            raise RuntimeError(
+                'SNORM_STEP6_ORACLE_AUDIT is diagnostic-only and requires '
+                '--test-only'
+            )
+        if _inference_ablation_steps != 0:
+            raise RuntimeError(
+                'SNORM_STEP6_ORACLE_AUDIT cannot be combined with '
+                'SNORM_INFERENCE_STEP_ABLATION'
+            )
+        if _adaptive_steps_v1:
+            raise RuntimeError(
+                'SNORM_STEP6_ORACLE_AUDIT audits Official E2 only; disable '
+                'SNORM_ADAPTIVE_STEPS_V1'
+            )
+        if dist_utils.get_world_size() != 1:
+            raise RuntimeError(
+                'SNORM_STEP6_ORACLE_AUDIT requires single-process evaluation'
+            )
+        _oracle_iou = float(os.environ.get(
+            'SNORM_STEP6_ORACLE_IOU', '0.5'
+        ))
+        _oracle_score = float(os.environ.get(
+            'SNORM_STEP6_ORACLE_SCORE_THRESHOLD', '0.05'
+        ))
+        if _oracle_iou < 0.0 or _oracle_iou > 1.0:
+            raise ValueError('SNORM_STEP6_ORACLE_IOU must be in [0, 1]')
+        if _oracle_score < 0.0 or _oracle_score > 1.0:
+            raise ValueError(
+                'SNORM_STEP6_ORACLE_SCORE_THRESHOLD must be in [0, 1]'
+            )
+        # Reuse Utility Audit candidate capture and side detector passes.
+        os.environ['SNORM_STEP6_UTILITY_AUDIT'] = '1'
+        os.environ['_SNORM_STEP6_ORACLE_AUDIT_ALLOWED'] = '1'
+    else:
+        os.environ.pop('_SNORM_STEP6_ORACLE_AUDIT_ALLOWED', None)
+    try:
         _step6_utility_audit = int(os.environ.get(
             'SNORM_STEP6_UTILITY_AUDIT', '0'
         ))
