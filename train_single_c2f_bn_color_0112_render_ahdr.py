@@ -1699,11 +1699,6 @@ def main(det_cfg, args):
                 'SNORM_LAMBDA_STAT_ABLATION cannot be combined with '
                 'SNORM_INFERENCE_STEP_ABLATION'
             )
-        if _adaptive_steps_v1:
-            raise RuntimeError(
-                'SNORM_LAMBDA_STAT_ABLATION cannot be combined with '
-                'SNORM_ADAPTIVE_STEPS_V1'
-            )
         if (_step6_utility_audit or _step6_oracle_audit
                 or _step6_signal_audit):
             raise RuntimeError(
