@@ -1733,6 +1733,89 @@ def main(det_cfg, args):
         )
     else:
         os.environ.pop('_SNORM_LAMBDA_STAT_ABLATION_ALLOWED', None)
+    _o1_o5_blend_raw = os.environ.get(
+        'SNORM_O1_O5_BLEND_ABLATION', 'off'
+    ).strip()
+    _o1_o5_blend_alpha = None
+    if _o1_o5_blend_raw.lower() != 'off':
+        try:
+            _o1_o5_blend_alpha = float(_o1_o5_blend_raw)
+        except ValueError:
+            raise ValueError(
+                'SNORM_O1_O5_BLEND_ABLATION must be off or a finite float '
+                'in [0, 1]'
+            )
+        if (not math.isfinite(_o1_o5_blend_alpha)
+                or _o1_o5_blend_alpha < 0.0
+                or _o1_o5_blend_alpha > 1.0):
+            raise ValueError(
+                'SNORM_O1_O5_BLEND_ABLATION must be a finite float in '
+                '[0, 1], got %s' % _o1_o5_blend_raw
+            )
+        if not args.test_only:
+            raise RuntimeError(
+                'SNORM_O1_O5_BLEND_ABLATION requires --test-only'
+            )
+        if _inference_ablation_steps != 0:
+            raise RuntimeError(
+                'SNORM_O1_O5_BLEND_ABLATION cannot be combined with '
+                'SNORM_INFERENCE_STEP_ABLATION'
+            )
+        if _adaptive_steps_v1:
+            raise RuntimeError(
+                'SNORM_O1_O5_BLEND_ABLATION cannot be combined with '
+                'SNORM_ADAPTIVE_STEPS_V1'
+            )
+        if _lambda_stat_ablation is not None:
+            raise RuntimeError(
+                'SNORM_O1_O5_BLEND_ABLATION cannot be combined with '
+                'SNORM_LAMBDA_STAT_ABLATION'
+            )
+        if (_step6_utility_audit or _step6_oracle_audit
+                or _step6_signal_audit):
+            raise RuntimeError(
+                'SNORM_O1_O5_BLEND_ABLATION cannot be combined with '
+                'Step6 utility, oracle, or signal audit'
+            )
+        if os.environ.get('SNORM_ABLATION', 'full') != 'full':
+            raise RuntimeError(
+                'SNORM_O1_O5_BLEND_ABLATION requires SNORM_ABLATION=full'
+            )
+        if int(os.environ.get('SNORM_STEPS', '6')) != 6:
+            raise RuntimeError(
+                'SNORM_O1_O5_BLEND_ABLATION requires SNORM_STEPS=6'
+            )
+        if abs(float(os.environ.get('SNORM_RES_W', '0.6')) - 0.6) > 1e-12:
+            raise RuntimeError(
+                'SNORM_O1_O5_BLEND_ABLATION requires SNORM_RES_W=0.6'
+            )
+        if os.environ.get('SNORM_STEP6_SRC', '5') != '5':
+            raise RuntimeError(
+                'SNORM_O1_O5_BLEND_ABLATION requires SNORM_STEP6_SRC=5'
+            )
+        try:
+            _blend_legacy_ema = float(os.environ.get('SNORM_EMA', '0.85'))
+        except ValueError:
+            raise ValueError(
+                'SNORM_EMA must be 0.85 for O1/O5 blend ablation'
+            )
+        if (not math.isfinite(_blend_legacy_ema)
+                or abs(_blend_legacy_ema - 0.85) > 1e-12):
+            raise RuntimeError(
+                'SNORM_O1_O5_BLEND_ABLATION requires SNORM_EMA=0.85'
+            )
+        if dist_utils.get_world_size() != 1:
+            raise RuntimeError(
+                'SNORM_O1_O5_BLEND_ABLATION requires single-process '
+                'evaluation'
+            )
+        os.environ['_SNORM_O1_O5_BLEND_ABLATION_ALLOWED'] = '1'
+        print(
+            '[SNorm O1/O5 Blend Ablation] alpha=%.6f'
+            % _o1_o5_blend_alpha
+        )
+    else:
+        os.environ.pop('_SNORM_O1_O5_BLEND_ABLATION_ALLOWED', None)
     _step6_candidate_audit = bool(
         _step6_utility_audit or _step6_oracle_audit
     )

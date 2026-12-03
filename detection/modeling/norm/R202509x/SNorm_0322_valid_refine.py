@@ -1081,6 +1081,25 @@ class SNorm(nn.Module):
             _adaptive_steps_log = int(os.environ.get(
                 'SNORM_ADAPTIVE_STEPS_LOG', '0'
             ))
+            _o1_o5_blend_raw = os.environ.get(
+                'SNORM_O1_O5_BLEND_ABLATION', 'off'
+            ).strip()
+            _o1_o5_blend_alpha = None
+            if _o1_o5_blend_raw.lower() != 'off':
+                try:
+                    _o1_o5_blend_alpha = float(_o1_o5_blend_raw)
+                except ValueError:
+                    raise ValueError(
+                        'SNORM_O1_O5_BLEND_ABLATION must be off or a '
+                        'finite float in [0, 1]'
+                    )
+                if (not np.isfinite(_o1_o5_blend_alpha)
+                        or _o1_o5_blend_alpha < 0.0
+                        or _o1_o5_blend_alpha > 1.0):
+                    raise ValueError(
+                        'SNORM_O1_O5_BLEND_ABLATION must be a finite float '
+                        'in [0, 1], got %s' % _o1_o5_blend_raw
+                    )
             try:
                 _step6_candidate_audit = int(os.environ.get(
                     'SNORM_STEP6_UTILITY_AUDIT', '0'
@@ -1158,6 +1177,40 @@ class SNorm(nn.Module):
                     raise RuntimeError(
                         'SNORM_STEP6_SIGNAL_AUDIT requires SNORM_STEPS=6'
                     )
+            if _o1_o5_blend_alpha is not None:
+                if (self.training or _ablation != 'full'
+                        or os.environ.get(
+                            '_SNORM_O1_O5_BLEND_ABLATION_ALLOWED', '0'
+                        ) != '1'):
+                    raise RuntimeError(
+                        'SNORM_O1_O5_BLEND_ABLATION is allowed only by the '
+                        'explicit --test-only full-AHDR evaluation path'
+                    )
+                if _inference_ablation_steps != 0:
+                    raise RuntimeError(
+                        'SNORM_O1_O5_BLEND_ABLATION cannot be combined with '
+                        'SNORM_INFERENCE_STEP_ABLATION'
+                    )
+                if _adaptive_steps_v1:
+                    raise RuntimeError(
+                        'SNORM_O1_O5_BLEND_ABLATION cannot be combined with '
+                        'SNORM_ADAPTIVE_STEPS_V1'
+                    )
+                if _lambda_stat_ablation is not None:
+                    raise RuntimeError(
+                        'SNORM_O1_O5_BLEND_ABLATION cannot be combined with '
+                        'SNORM_LAMBDA_STAT_ABLATION'
+                    )
+                if (_step6_candidate_audit or _step6_oracle_audit
+                        or _step6_signal_audit):
+                    raise RuntimeError(
+                        'SNORM_O1_O5_BLEND_ABLATION cannot be combined with '
+                        'Step6 utility, oracle, or signal audit'
+                    )
+                if _normal_steps != 6:
+                    raise RuntimeError(
+                        'SNORM_O1_O5_BLEND_ABLATION requires SNORM_STEPS=6'
+                    )
             _step6_candidate_audit = bool(
                 _step6_candidate_audit or _step6_oracle_audit
             )
@@ -1195,6 +1248,8 @@ class SNorm(nn.Module):
                         'SNORM_ADAPTIVE_STEPS_V1 is allowed only by the '
                         'explicit --test-only full-AHDR evaluation path'
                     )
+                _steps = 5
+            elif _o1_o5_blend_alpha is not None:
                 _steps = 5
             elif _inference_ablation_steps != 0:
                 if self.training or os.environ.get(
@@ -1263,6 +1318,9 @@ class SNorm(nn.Module):
                 _step6_utility_step5 = None
                 _step6_utility_step6 = None
                 _adaptive_step1_output = None
+                _blend_step1_output = (
+                    output if _o1_o5_blend_alpha is not None else None
+                )
                 _adaptive_d1 = None
                 _adaptive_continue_mask = None
                 _adaptive_threshold = None
@@ -1367,6 +1425,18 @@ class SNorm(nn.Module):
                     if _do_debug:
                         _all_steps[5] = output.clone()
                         _all_refs[5] = feats_mem[4].clone()
+
+                if _o1_o5_blend_alpha is not None:
+                    if _o1_o5_blend_alpha == 0.0:
+                        output = _blend_step1_output
+                    elif _o1_o5_blend_alpha == 1.0:
+                        output = output
+                    else:
+                        output = (
+                            _blend_step1_output
+                            + _o1_o5_blend_alpha
+                            * (output - _blend_step1_output)
+                        )
 
                 if _adaptive_steps_v1:
                     _adaptive_mask_view = _adaptive_continue_mask.view(
