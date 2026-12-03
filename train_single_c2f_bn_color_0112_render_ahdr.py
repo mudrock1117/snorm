@@ -1671,6 +1671,73 @@ def main(det_cfg, args):
         os.environ['_SNORM_STEP6_SIGNAL_AUDIT_ALLOWED'] = '1'
     else:
         os.environ.pop('_SNORM_STEP6_SIGNAL_AUDIT_ALLOWED', None)
+    _lambda_stat_raw = os.environ.get(
+        'SNORM_LAMBDA_STAT_ABLATION', 'off'
+    ).strip()
+    _lambda_stat_ablation = None
+    if _lambda_stat_raw.lower() != 'off':
+        try:
+            _lambda_stat_ablation = float(_lambda_stat_raw)
+        except ValueError:
+            raise ValueError(
+                'SNORM_LAMBDA_STAT_ABLATION must be off or a finite float '
+                'in [0, 1]'
+            )
+        if (not math.isfinite(_lambda_stat_ablation)
+                or _lambda_stat_ablation < 0.0
+                or _lambda_stat_ablation > 1.0):
+            raise ValueError(
+                'SNORM_LAMBDA_STAT_ABLATION must be a finite float in '
+                '[0, 1], got %s' % _lambda_stat_raw
+            )
+        if not args.test_only:
+            raise RuntimeError(
+                'SNORM_LAMBDA_STAT_ABLATION requires --test-only'
+            )
+        if _inference_ablation_steps != 0:
+            raise RuntimeError(
+                'SNORM_LAMBDA_STAT_ABLATION cannot be combined with '
+                'SNORM_INFERENCE_STEP_ABLATION'
+            )
+        if _adaptive_steps_v1:
+            raise RuntimeError(
+                'SNORM_LAMBDA_STAT_ABLATION cannot be combined with '
+                'SNORM_ADAPTIVE_STEPS_V1'
+            )
+        if (_step6_utility_audit or _step6_oracle_audit
+                or _step6_signal_audit):
+            raise RuntimeError(
+                'SNORM_LAMBDA_STAT_ABLATION cannot be combined with '
+                'Step6 utility, oracle, or signal audit'
+            )
+        if os.environ.get('SNORM_ABLATION', 'full') != 'full':
+            raise RuntimeError(
+                'SNORM_LAMBDA_STAT_ABLATION requires SNORM_ABLATION=full'
+            )
+        if int(os.environ.get('SNORM_STEPS', '6')) != 6:
+            raise RuntimeError(
+                'SNORM_LAMBDA_STAT_ABLATION requires SNORM_STEPS=6'
+            )
+        if abs(float(os.environ.get('SNORM_RES_W', '0.6')) - 0.6) > 1e-12:
+            raise RuntimeError(
+                'SNORM_LAMBDA_STAT_ABLATION requires SNORM_RES_W=0.6'
+            )
+        if os.environ.get('SNORM_STEP6_SRC', '5') != '5':
+            raise RuntimeError(
+                'SNORM_LAMBDA_STAT_ABLATION requires SNORM_STEP6_SRC=5'
+            )
+        if dist_utils.get_world_size() != 1:
+            raise RuntimeError(
+                'SNORM_LAMBDA_STAT_ABLATION requires single-process '
+                'evaluation'
+            )
+        os.environ['_SNORM_LAMBDA_STAT_ABLATION_ALLOWED'] = '1'
+        print(
+            '[SNorm LambdaStat Ablation] lambda_stat=%.6f'
+            % _lambda_stat_ablation
+        )
+    else:
+        os.environ.pop('_SNORM_LAMBDA_STAT_ABLATION_ALLOWED', None)
     _step6_candidate_audit = bool(
         _step6_utility_audit or _step6_oracle_audit
     )

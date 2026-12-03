@@ -1023,10 +1023,43 @@ class SNorm(nn.Module):
                     [1.0, 1.0, 0.5],
             ]
 
+            _lambda_stat_raw = os.environ.get(
+                'SNORM_LAMBDA_STAT_ABLATION', 'off'
+            ).strip()
+            _lambda_stat_ablation = None
+            if _lambda_stat_raw.lower() != 'off':
+                try:
+                    _lambda_stat_ablation = float(_lambda_stat_raw)
+                except ValueError:
+                    raise ValueError(
+                        'SNORM_LAMBDA_STAT_ABLATION must be off or a '
+                        'finite float in [0, 1]'
+                    )
+                if (not np.isfinite(_lambda_stat_ablation)
+                        or _lambda_stat_ablation < 0.0
+                        or _lambda_stat_ablation > 1.0):
+                    raise ValueError(
+                        'SNORM_LAMBDA_STAT_ABLATION must be a finite float '
+                        'in [0, 1], got %s' % _lambda_stat_raw
+                    )
+                if (self.training
+                        or os.environ.get(
+                            '_SNORM_LAMBDA_STAT_ABLATION_ALLOWED', '0'
+                        ) != '1'):
+                    raise RuntimeError(
+                        'SNORM_LAMBDA_STAT_ABLATION is allowed only by the '
+                        'explicit --test-only Official E2 evaluation path'
+                    )
+
             feats_mem = []
             for idx_k in range(len(w_au)):
                 for idx_ in range(len(kernel_sz_set)):
-                    _ema_eval = float(os.environ.get('SNORM_EMA', '0.85'))
+                    if _lambda_stat_ablation is None:
+                        _ema_eval = float(os.environ.get(
+                            'SNORM_EMA', '0.85'
+                        ))
+                    else:
+                        _ema_eval = _lambda_stat_ablation
                     feats_ = self.user_norm_v2(feats_0, kernel_sz_set=kernel_sz_set[idx_],
                                                w_a=w_au[idx_k][0], w_u=w_au[idx_k][1],
                                                ema=_ema_eval, eps=1e-5)
