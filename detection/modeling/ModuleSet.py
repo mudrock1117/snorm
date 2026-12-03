@@ -467,6 +467,17 @@ class ModuleSet(nn.Module):
             )
         return str(image_id)
 
+    def _next_step6_audit_identity(self, img_metas):
+        image_ids = [self._step6_utility_image_id(meta) for meta in img_metas]
+        start_index = getattr(self, '_step6_oracle_evaluation_index', 0)
+        evaluation_indices = [
+            start_index + index for index in range(len(image_ids))
+        ]
+        self._step6_oracle_evaluation_index = (
+            start_index + len(image_ids)
+        )
+        return image_ids, evaluation_indices
+
     @staticmethod
     def _step6_utility_detection_stats(detection):
         scores = detection.get('scores')
@@ -637,8 +648,48 @@ class ModuleSet(nn.Module):
                 writer.writeheader()
             writer.writerows(rows)
 
+    def _write_step6_signal_rows(
+            self, stats, image_ids, evaluation_indices):
+        fieldnames = [
+            'evaluation_index', 'image_id', 'd1',
+            'adaptive_threshold', 'base_step', 'd6b', 'r6b', 'c6',
+            'd61', 'd65', 'd1b', 'd5b', 'd6_from_B',
+            'B_mean', 'B_std', 'O1_mean', 'O1_std',
+            'O5_mean', 'O5_std', 'O6_mean', 'O6_std',
+        ]
+        missing = [name for name in fieldnames[2:] if name not in stats]
+        if missing:
+            raise RuntimeError(
+                'Step6 signal audit fields missing: %s' % missing
+            )
+        if any(len(stats[name]) != len(image_ids)
+               for name in fieldnames[2:]):
+            raise RuntimeError('Step6 signal audit batch size mismatch')
+        rows = []
+        for index, image_id in enumerate(image_ids):
+            row = {
+                'evaluation_index': evaluation_indices[index],
+                'image_id': image_id,
+            }
+            for name in fieldnames[2:]:
+                value = stats[name][index]
+                row[name] = (
+                    int(value) if name == 'base_step' else float(value)
+                )
+            rows.append(row)
+        audit_dir = os.environ.get(
+            'SNORM_STEP6_SIGNAL_AUDIT_DIR',
+            './debug/snorm_step6_signal_audit'
+        )
+        self._write_step6_oracle_csv(
+            os.path.join(audit_dir, 'step6_signal.csv'),
+            fieldnames,
+            rows,
+        )
+
     def _run_step6_utility_audit(
             self, images, img_metas, targets, candidate_dict,
+            image_ids, evaluation_indices,
             utility_enabled=True, oracle_enabled=False):
         if self.training:
             raise RuntimeError('Step6 audit cannot run while training')
@@ -655,11 +706,6 @@ class ModuleSet(nn.Module):
             raise RuntimeError('Step6 audit candidates missing: %s' % missing)
         if len(targets) != len(img_metas):
             raise RuntimeError('Step6 oracle targets do not match img_metas')
-        image_ids = [self._step6_utility_image_id(meta) for meta in img_metas]
-        start_index = getattr(self, '_step6_oracle_evaluation_index', 0)
-        evaluation_indices = [start_index + index
-                              for index in range(len(image_ids))]
-        self._step6_oracle_evaluation_index = start_index + len(image_ids)
         iou_threshold = float(os.environ.get(
             'SNORM_STEP6_ORACLE_IOU', '0.5'))
         score_threshold = float(os.environ.get(
@@ -1340,10 +1386,29 @@ class ModuleSet(nn.Module):
             _oracle_audit = (
                 os.environ.get('SNORM_STEP6_ORACLE_AUDIT', '0') == '1'
             )
+            _signal_audit = (
+                os.environ.get('SNORM_STEP6_SIGNAL_AUDIT', '0') == '1'
+            )
+            if _utility_audit or _oracle_audit or _signal_audit:
+                _audit_image_ids, _audit_evaluation_indices = (
+                    self._next_step6_audit_identity(img_metas)
+                )
+            if _signal_audit:
+                _signal_stats = feat_dict.pop('step6_signal_stats', None)
+                if _signal_stats is None:
+                    raise RuntimeError(
+                        'Step6 signal audit statistics were not produced'
+                    )
+                self._write_step6_signal_rows(
+                    _signal_stats,
+                    _audit_image_ids,
+                    _audit_evaluation_indices,
+                )
             if _utility_audit or _oracle_audit:
                 # One shared side pass; dets_w remains the sole evaluator input.
                 self._run_step6_utility_audit(
                     images, img_metas, targets, feat_dict,
+                    _audit_image_ids, _audit_evaluation_indices,
                     utility_enabled=_utility_audit,
                     oracle_enabled=_oracle_audit,
                 )

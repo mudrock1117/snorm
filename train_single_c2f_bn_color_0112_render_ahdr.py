@@ -1620,6 +1620,57 @@ def main(det_cfg, args):
                 'SNORM_STEP6_UTILITY_AUDIT requires single-process '
                 'evaluation for one deterministic CSV'
             )
+    try:
+        _step6_signal_audit = int(os.environ.get(
+            'SNORM_STEP6_SIGNAL_AUDIT', '0'
+        ))
+    except ValueError:
+        raise ValueError('SNORM_STEP6_SIGNAL_AUDIT must be 0 or 1')
+    if _step6_signal_audit not in (0, 1):
+        raise ValueError(
+            'SNORM_STEP6_SIGNAL_AUDIT must be 0 or 1, got %s'
+            % _step6_signal_audit
+        )
+    if _step6_signal_audit:
+        if not args.test_only:
+            raise RuntimeError(
+                'SNORM_STEP6_SIGNAL_AUDIT is diagnostic-only and requires '
+                '--test-only'
+            )
+        if _inference_ablation_steps != 0:
+            raise RuntimeError(
+                'SNORM_STEP6_SIGNAL_AUDIT cannot be combined with '
+                'SNORM_INFERENCE_STEP_ABLATION'
+            )
+        if _adaptive_steps_v1:
+            raise RuntimeError(
+                'SNORM_STEP6_SIGNAL_AUDIT cannot be combined with '
+                'SNORM_ADAPTIVE_STEPS_V1'
+            )
+        if os.environ.get('SNORM_ABLATION', 'full') != 'full':
+            raise RuntimeError(
+                'SNORM_STEP6_SIGNAL_AUDIT requires full AHDR inference'
+            )
+        if int(os.environ.get('SNORM_STEPS', '6')) != 6:
+            raise RuntimeError(
+                'SNORM_STEP6_SIGNAL_AUDIT requires SNORM_STEPS=6'
+            )
+        if abs(float(os.environ.get('SNORM_RES_W', '0.6')) - 0.6) > 1e-12:
+            raise RuntimeError(
+                'SNORM_STEP6_SIGNAL_AUDIT requires SNORM_RES_W=0.6'
+            )
+        if os.environ.get('SNORM_STEP6_SRC', '5') != '5':
+            raise RuntimeError(
+                'SNORM_STEP6_SIGNAL_AUDIT requires SNORM_STEP6_SRC=5'
+            )
+        if dist_utils.get_world_size() != 1:
+            raise RuntimeError(
+                'SNORM_STEP6_SIGNAL_AUDIT requires single-process '
+                'evaluation for one deterministic CSV'
+            )
+        os.environ['_SNORM_STEP6_SIGNAL_AUDIT_ALLOWED'] = '1'
+    else:
+        os.environ.pop('_SNORM_STEP6_SIGNAL_AUDIT_ALLOWED', None)
     _step6_candidate_audit = bool(
         _step6_utility_audit or _step6_oracle_audit
     )

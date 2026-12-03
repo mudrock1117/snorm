@@ -474,6 +474,78 @@ class SNorm(nn.Module):
         finally:
             os.close(append_fd)
 
+    @staticmethod
+    def _normalized_l1_per_sample(output, base, eps=1e-6):
+        reduce_dims = tuple(range(1, output.dim()))
+        return (
+            (output - base).abs().mean(dim=reduce_dims)
+            / (base.abs().mean(dim=reduce_dims) + eps)
+        )
+
+    @classmethod
+    def _step6_restoration_signal_stats(
+            cls, base, step1, step5, step6, adaptive_threshold):
+        with torch.no_grad():
+            base_d = base.detach()
+            step1_d = step1.detach()
+            step5_d = step5.detach()
+            step6_d = step6.detach()
+            reduce_dims = tuple(range(1, base_d.dim()))
+            d1 = cls._normalized_l1_per_sample(step1_d, base_d)
+            use_step5 = d1 >= float(adaptive_threshold)
+            mask = use_step5.view(
+                use_step5.size(0), *([1] * (base_d.dim() - 1))
+            )
+            adaptive_base = torch.where(mask, step5_d, step1_d)
+            d6b = cls._normalized_l1_per_sample(step6_d, adaptive_base)
+            r6b = (
+                (step6_d - base_d).abs().mean(dim=reduce_dims)
+                / ((adaptive_base - base_d).abs().mean(
+                    dim=reduce_dims
+                ) + 1e-6)
+            )
+            vb = (adaptive_base - base_d).reshape(base_d.size(0), -1)
+            v6 = (step6_d - adaptive_base).reshape(base_d.size(0), -1)
+            c6 = (
+                (vb * v6).sum(dim=1)
+                / (
+                    vb.norm(p=2, dim=1) * v6.norm(p=2, dim=1)
+                    + 1e-6
+                )
+            )
+            d61 = cls._normalized_l1_per_sample(step6_d, step1_d)
+            d65 = cls._normalized_l1_per_sample(step6_d, step5_d)
+            d5_from_base = cls._normalized_l1_per_sample(step5_d, base_d)
+            d6_from_base = cls._normalized_l1_per_sample(step6_d, base_d)
+            stats = {
+                'd1': d1,
+                'adaptive_threshold': d1.new_full(
+                    d1.shape, float(adaptive_threshold)
+                ),
+                'base_step': torch.where(
+                    use_step5,
+                    d1.new_full(d1.shape, 5.0),
+                    d1.new_full(d1.shape, 1.0),
+                ),
+                'd6b': d6b,
+                'r6b': r6b,
+                'c6': c6,
+                'd61': d61,
+                'd65': d65,
+                'd1b': d1,
+                'd5b': d5_from_base,
+                'd6_from_B': d6_from_base,
+            }
+            for name, tensor in (
+                    ('B', base_d), ('O1', step1_d),
+                    ('O5', step5_d), ('O6', step6_d)):
+                stats[name + '_mean'] = tensor.mean(dim=reduce_dims)
+                stats[name + '_std'] = tensor.std(dim=reduce_dims)
+            return {
+                key: value.detach().cpu().tolist()
+                for key, value in stats.items()
+            }
+
     def _clip_internal_params(self):
         self.alpha_ba.data.clamp_(0.1, 10.0)
         self.alpha_bu.data.clamp_(-2.0, 2.0)
@@ -1018,6 +1090,41 @@ class SNorm(nn.Module):
                     'SNORM_STEP6_ORACLE_AUDIT must be 0 or 1, got %s'
                     % _step6_oracle_audit
                 )
+            try:
+                _step6_signal_audit = int(os.environ.get(
+                    'SNORM_STEP6_SIGNAL_AUDIT', '0'
+                ))
+            except ValueError:
+                raise ValueError(
+                    'SNORM_STEP6_SIGNAL_AUDIT must be 0 or 1'
+                )
+            if _step6_signal_audit not in (0, 1):
+                raise ValueError(
+                    'SNORM_STEP6_SIGNAL_AUDIT must be 0 or 1, got %s'
+                    % _step6_signal_audit
+                )
+            if _step6_signal_audit:
+                if (self.training or _ablation != 'full'
+                        or os.environ.get(
+                            '_SNORM_STEP6_SIGNAL_AUDIT_ALLOWED', '0') != '1'):
+                    raise RuntimeError(
+                        'Step6 signal audit is allowed only by the '
+                        'explicit --test-only full-AHDR evaluation path'
+                    )
+                if _inference_ablation_steps != 0:
+                    raise RuntimeError(
+                        'SNORM_STEP6_SIGNAL_AUDIT cannot be combined with '
+                        'SNORM_INFERENCE_STEP_ABLATION'
+                    )
+                if _adaptive_steps_v1:
+                    raise RuntimeError(
+                        'SNORM_STEP6_SIGNAL_AUDIT cannot be combined with '
+                        'SNORM_ADAPTIVE_STEPS_V1'
+                    )
+                if _normal_steps != 6:
+                    raise RuntimeError(
+                        'SNORM_STEP6_SIGNAL_AUDIT requires SNORM_STEPS=6'
+                    )
             _step6_candidate_audit = bool(
                 _step6_candidate_audit or _step6_oracle_audit
             )
@@ -1113,8 +1220,12 @@ class SNorm(nn.Module):
                 _previous = save_im0 if (_diag is not None or _inference_audit) else None
                 _raw_render = self._legacy_render_tensor(feats_mem[0], save_im0, feats_mem[1])
                 output = _raw_render * _res_w + save_im0 * (1 - _res_w)
+                _step6_signal_capture = bool(_step6_signal_audit)
+                _step6_reference_capture = bool(
+                    _step6_candidate_audit or _step6_signal_capture
+                )
                 _step6_utility_step1 = (
-                    output.detach() if _step6_candidate_audit else None
+                    output.detach() if _step6_reference_capture else None
                 )
                 _step6_utility_step5 = None
                 _step6_utility_step6 = None
@@ -1131,16 +1242,8 @@ class SNorm(nn.Module):
                     with torch.no_grad():
                         _adaptive_output_d = output.detach()
                         _adaptive_base_d = save_im0.detach()
-                        _adaptive_reduce_dims = tuple(
-                            range(1, _adaptive_output_d.dim())
-                        )
-                        _adaptive_d1 = (
-                            (_adaptive_output_d - _adaptive_base_d).abs().mean(
-                                dim=_adaptive_reduce_dims
-                            )
-                            / (_adaptive_base_d.abs().mean(
-                                dim=_adaptive_reduce_dims
-                            ) + 1e-6)
+                        _adaptive_d1 = self._normalized_l1_per_sample(
+                            _adaptive_output_d, _adaptive_base_d
                         ).detach()
                         _adaptive_continue_mask = (
                             _adaptive_d1 >= _adaptive_threshold
@@ -1217,7 +1320,7 @@ class SNorm(nn.Module):
                     _previous = output if (_diag is not None or _inference_audit) else None
                     _raw_render = self._legacy_render_tensor(feats_mem[4], output, feats_mem[3])
                     output = _raw_render * _res_w + save_im0 * (1 - _res_w)
-                    if _step6_candidate_audit:
+                    if _step6_reference_capture:
                         _step6_utility_step5 = output.detach()
                     if _inference_audit:
                         self._record_inference_audit(
@@ -1257,7 +1360,7 @@ class SNorm(nn.Module):
                     output = _raw_render * _res_w + save_im0 * (1 - _res_w)
                     _output_before_structure = output if _inference_audit else None
                     output = self._apply_structure_guidance(save_im0, output)
-                    if _step6_candidate_audit:
+                    if _step6_reference_capture:
                         _step6_utility_step6 = output.detach()
                     if _inference_audit:
                         self._record_inference_audit(
@@ -1309,6 +1412,25 @@ class SNorm(nn.Module):
                 if _diag is not None:
                     _diag.flush()
 
+            _step6_signal_stats = None
+            if _step6_signal_audit:
+                if (_step6_utility_step1 is None
+                        or _step6_utility_step5 is None
+                        or _step6_utility_step6 is None):
+                    raise RuntimeError(
+                        'Step6 signal audit references were not all produced'
+                    )
+                _signal_threshold = float(os.environ.get(
+                    'SNORM_ADAPTIVE_STEPS_THRESHOLD', '0.10'
+                ))
+                _step6_signal_stats = self._step6_restoration_signal_stats(
+                    save_im0,
+                    _step6_utility_step1,
+                    _step6_utility_step5,
+                    _step6_utility_step6,
+                    _signal_threshold,
+                )
+
             # D4 is deliberately outside the recurrent AHDR loop:
             # E2's complete six-step render path stays frozen and unchanged.
             if self._d4_enabled:
@@ -1323,6 +1445,8 @@ class SNorm(nn.Module):
 
             output = self.norm_forward(output)
             output_dict = {'feature_dict': feats_mem, 'weight_dict': [None]}
+            if _step6_signal_audit:
+                output_dict['step6_signal_stats'] = _step6_signal_stats
             if _step6_candidate_audit:
                 if (_step6_utility_step1 is None
                         or _step6_utility_step5 is None
