@@ -1,4 +1,5 @@
 import argparse
+import csv
 import datetime
 import math
 import os
@@ -1490,6 +1491,85 @@ a3_controller=None):
     elif _a3_active:
         print('[A3/A4/B1/B2] proj_norm frozen: skipped epoch state clipping/reset/compute_norm_parameters')
 
+def _run_source_d1_calibration(
+        model_without_ddp, source_loader, device):
+    if source_loader.dataset.dataset_name != 'bdd_daytime_clear_train':
+        raise RuntimeError(
+            'Source D1 calibration requires bdd_daytime_clear_train, got %s'
+            % source_loader.dataset.dataset_name
+        )
+    model_without_ddp.eval()
+    values = []
+    print('[Source D1 Calibration Audit] starting source-only pass')
+    with torch.no_grad():
+        for batch in source_loader:
+            images, _, _, _, _, _, _, _ = batch
+            images = images.to(device)
+            _, feature_dict = model_without_ddp.teacher.proj_norm(
+                images,
+                targets=None,
+                moe_mode=7,
+            )
+            batch_values = feature_dict.pop('source_d1', None)
+            if batch_values is None:
+                raise RuntimeError(
+                    'SNorm did not return source D1 calibration values'
+                )
+            values.extend(float(value) for value in batch_values)
+    if not values:
+        raise RuntimeError('Source D1 calibration produced no samples')
+
+    output_dir = os.environ.get(
+        'SNORM_SOURCE_D1_CALIBRATION_LOG_DIR',
+        './debug/source_d1_calibration'
+    )
+    os.makedirs(output_dir, exist_ok=True)
+    csv_path = os.path.join(output_dir, 'source_d1_calibration.csv')
+    with open(csv_path, 'w', newline='') as stream:
+        writer = csv.writer(stream)
+        writer.writerow(['sample_index', 'd1'])
+        for sample_index, value in enumerate(values):
+            writer.writerow([sample_index, '%.10g' % value])
+
+    array = np.asarray(values, dtype=np.float64)
+    statistics = {
+        'N': int(array.size),
+        'min': float(array.min()),
+        'max': float(array.max()),
+        'mean': float(array.mean()),
+        'std': float(array.std()),
+    }
+    for percentile in (1, 5, 10, 25, 50, 75, 90, 95, 99):
+        statistics['P%02d' % percentile] = float(
+            np.percentile(array, percentile)
+        )
+
+    print('[Source D1 Calibration Audit]')
+    for name in (
+            'N', 'min', 'max', 'mean', 'std',
+            'P01', 'P05', 'P10', 'P25', 'P50',
+            'P75', 'P90', 'P95', 'P99'):
+        if name == 'N':
+            print('%s = %d' % (name, statistics[name]))
+        else:
+            print('%s = %.10g' % (name, statistics[name]))
+    candidates = {
+        'tau_p75': statistics['P75'],
+        'tau_p90': statistics['P90'],
+        'tau_p95': statistics['P95'],
+        'tau_mu_1sigma': statistics['mean'] + statistics['std'],
+        'tau_mu_1p5sigma': (
+            statistics['mean'] + 1.5 * statistics['std']
+        ),
+        'tau_mu_2sigma': statistics['mean'] + 2.0 * statistics['std'],
+    }
+    for name in (
+            'tau_p75', 'tau_p90', 'tau_p95',
+            'tau_mu_1sigma', 'tau_mu_1p5sigma', 'tau_mu_2sigma'):
+        print('%s = %.10g' % (name, candidates[name]))
+    print('csv = %s' % csv_path)
+
+
 def main(det_cfg, args):
     global best_mAP, best_sum_mAP, best_step
     global current_foggy_mAP, current_night_mAP
@@ -1816,6 +1896,80 @@ def main(det_cfg, args):
         )
     else:
         os.environ.pop('_SNORM_O1_O5_BLEND_ABLATION_ALLOWED', None)
+    try:
+        _source_d1_calibration_audit = int(os.environ.get(
+            'SNORM_SOURCE_D1_CALIBRATION_AUDIT', '0'
+        ))
+    except ValueError:
+        raise ValueError(
+            'SNORM_SOURCE_D1_CALIBRATION_AUDIT must be 0 or 1'
+        )
+    if _source_d1_calibration_audit not in (0, 1):
+        raise ValueError(
+            'SNORM_SOURCE_D1_CALIBRATION_AUDIT must be 0 or 1, got %s'
+            % _source_d1_calibration_audit
+        )
+    if _source_d1_calibration_audit:
+        if not args.test_only:
+            raise RuntimeError(
+                'Source D1 calibration audit requires --test-only'
+            )
+        if (_adaptive_steps_v1 or _inference_ablation_steps != 0
+                or _lambda_stat_ablation is not None
+                or _o1_o5_blend_alpha is not None
+                or _step6_utility_audit
+                or _step6_oracle_audit
+                or _step6_signal_audit):
+            raise RuntimeError(
+                'Source D1 calibration audit cannot be combined with '
+                'inference ablations or Step6 audits'
+            )
+        if os.environ.get('SNORM_ABLATION', 'full') != 'full':
+            raise RuntimeError(
+                'Source D1 calibration audit requires SNORM_ABLATION=full'
+            )
+        if int(os.environ.get('SNORM_STEPS', '6')) != 6:
+            raise RuntimeError(
+                'Source D1 calibration audit requires SNORM_STEPS=6'
+            )
+        if abs(float(os.environ.get('SNORM_RES_W', '0.6')) - 0.6) > 1e-12:
+            raise RuntimeError(
+                'Source D1 calibration audit requires SNORM_RES_W=0.6'
+            )
+        if os.environ.get('SNORM_STEP6_SRC', '5') != '5':
+            raise RuntimeError(
+                'Source D1 calibration audit requires SNORM_STEP6_SRC=5'
+            )
+        if os.environ.get('SNORM_KERNEL_MODE', 'default') != 'default':
+            raise RuntimeError(
+                'Source D1 calibration audit requires default kernels'
+            )
+        try:
+            _source_calibration_ema = float(
+                os.environ.get('SNORM_EMA', '0.85')
+            )
+        except ValueError:
+            raise ValueError(
+                'SNORM_EMA must be 0.85 for source D1 calibration'
+            )
+        if (not math.isfinite(_source_calibration_ema)
+                or abs(_source_calibration_ema - 0.85) > 1e-12):
+            raise RuntimeError(
+                'Source D1 calibration audit requires SNORM_EMA=0.85'
+            )
+        if dist_utils.get_world_size() != 1:
+            raise RuntimeError(
+                'Source D1 calibration audit requires single-process '
+                'evaluation'
+            )
+        os.environ[
+            '_SNORM_SOURCE_D1_CALIBRATION_AUDIT_ALLOWED'
+        ] = '1'
+        print('[Source D1 Calibration Audit] enabled')
+    else:
+        os.environ.pop(
+            '_SNORM_SOURCE_D1_CALIBRATION_AUDIT_ALLOWED', None
+        )
     _step6_candidate_audit = bool(
         _step6_utility_audit or _step6_oracle_audit
     )
@@ -1857,9 +2011,30 @@ def main(det_cfg, args):
                 print('[{} DDP BATCH] optimizer steps/epoch ='.format(os.environ.get('SNORM_EXPERIMENT', 'E0')),
                       len(train_loader))
     
-    # 加载测试数据
-    test_loaders = build_data_loaders(det_cfg.DATASETS.TESTS, transforms=det_cfg.INPUT.TRANSFORMS_TEST, is_train=False,
-                                      distributed=args.distributed, num_workers=0)
+    # 加载测试数据；source calibration 使用 source images + eval transforms。
+    source_calibration_loader = None
+    test_loaders = None
+    if _source_d1_calibration_audit:
+        source_loaders = build_data_loaders(
+            ['bdd_daytime_clear_train'],
+            transforms=det_cfg.INPUT.TRANSFORMS_TEST,
+            is_train=False,
+            distributed=False,
+            num_workers=0,
+        )
+        if len(source_loaders) != 1:
+            raise RuntimeError(
+                'Source D1 calibration requires exactly one source loader'
+            )
+        source_calibration_loader = source_loaders[0]
+    else:
+        test_loaders = build_data_loaders(
+            det_cfg.DATASETS.TESTS,
+            transforms=det_cfg.INPUT.TRANSFORMS_TEST,
+            is_train=False,
+            distributed=args.distributed,
+            num_workers=0,
+        )
     
     ###load model
     device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
@@ -2379,7 +2554,18 @@ def main(det_cfg, args):
             else:
                 print('[D1] no historical best found')
     if args.test_only:
-        evaluation(model_det, test_loaders, device, types=det_cfg.TEST.EVAL_TYPES, output_dir=work_dir)
+        if _source_d1_calibration_audit:
+            _run_source_d1_calibration(
+                model_without_ddp,
+                source_calibration_loader,
+                device,
+            )
+        else:
+            evaluation(
+                model_det, test_loaders, device,
+                types=det_cfg.TEST.EVAL_TYPES,
+                output_dir=work_dir,
+            )
         return
     
     ##set optimizer##

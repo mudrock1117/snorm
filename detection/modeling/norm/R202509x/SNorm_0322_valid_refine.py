@@ -1081,6 +1081,19 @@ class SNorm(nn.Module):
             _adaptive_steps_log = int(os.environ.get(
                 'SNORM_ADAPTIVE_STEPS_LOG', '0'
             ))
+            try:
+                _source_d1_calibration_audit = int(os.environ.get(
+                    'SNORM_SOURCE_D1_CALIBRATION_AUDIT', '0'
+                ))
+            except ValueError:
+                raise ValueError(
+                    'SNORM_SOURCE_D1_CALIBRATION_AUDIT must be 0 or 1'
+                )
+            if _source_d1_calibration_audit not in (0, 1):
+                raise ValueError(
+                    'SNORM_SOURCE_D1_CALIBRATION_AUDIT must be 0 or 1, '
+                    'got %s' % _source_d1_calibration_audit
+                )
             _o1_o5_blend_raw = os.environ.get(
                 'SNORM_O1_O5_BLEND_ABLATION', 'off'
             ).strip()
@@ -1176,6 +1189,31 @@ class SNorm(nn.Module):
                 if _normal_steps != 6:
                     raise RuntimeError(
                         'SNORM_STEP6_SIGNAL_AUDIT requires SNORM_STEPS=6'
+                    )
+            if _source_d1_calibration_audit:
+                if (self.training or _ablation != 'full'
+                        or os.environ.get(
+                            '_SNORM_SOURCE_D1_CALIBRATION_AUDIT_ALLOWED',
+                            '0'
+                        ) != '1'):
+                    raise RuntimeError(
+                        'Source D1 calibration audit is allowed only by '
+                        'the explicit source-only test path'
+                    )
+                if (_inference_ablation_steps != 0
+                        or _adaptive_steps_v1
+                        or _lambda_stat_ablation is not None
+                        or _o1_o5_blend_alpha is not None
+                        or _step6_candidate_audit
+                        or _step6_oracle_audit
+                        or _step6_signal_audit):
+                    raise RuntimeError(
+                        'Source D1 calibration audit cannot be combined '
+                        'with inference ablations or Step6 audits'
+                    )
+                if _normal_steps != 6:
+                    raise RuntimeError(
+                        'Source D1 calibration audit requires SNORM_STEPS=6'
                     )
             if _o1_o5_blend_alpha is not None:
                 if (self.training or _ablation != 'full'
@@ -1343,6 +1381,17 @@ class SNorm(nn.Module):
                         _adaptive_log_sample_ids = (
                             self._next_adaptive_steps_log_ids(save_im0.size(0))
                         )
+                if _source_d1_calibration_audit:
+                    with torch.no_grad():
+                        _source_d1 = self._normalized_l1_per_sample(
+                            output.detach(), save_im0.detach()
+                        ).detach().cpu().tolist()
+                    output = self.norm_forward(output)
+                    return output, {
+                        'feature_dict': [],
+                        'weight_dict': [None],
+                        'source_d1': _source_d1,
+                    }
                 if _inference_audit:
                     self._record_inference_audit(
                         _audit_sample_ids, 1, save_im0, _raw_render,
