@@ -1,4 +1,5 @@
 import os
+import pickle
 import time
 
 import numpy as np
@@ -185,6 +186,71 @@ def save_error_analysis(image, img_meta, pred_boxes, pred_labels, pred_scores,
     save_path = os.path.join(error_dir, '{}_errors.png'.format(file_stem))
     plt.savefig(save_path, dpi=150, bbox_inches='tight')
     plt.close()
+
+
+def _cpu_prediction_copy(value):
+    if torch.is_tensor(value):
+        return value.detach().cpu()
+    if isinstance(value, dict):
+        return {
+            key: _cpu_prediction_copy(item)
+            for key, item in value.items()
+        }
+    if isinstance(value, list):
+        return [_cpu_prediction_copy(item) for item in value]
+    if isinstance(value, tuple):
+        return tuple(_cpu_prediction_copy(item) for item in value)
+    return value
+
+
+def _dump_eval_predictions(dataset, predictions, output_dir):
+    try:
+        enabled = int(os.environ.get(
+            'SNORM_DUMP_EVAL_PREDICTIONS', '0'
+        ))
+    except ValueError:
+        raise ValueError(
+            'SNORM_DUMP_EVAL_PREDICTIONS must be 0 or 1'
+        )
+    if enabled not in (0, 1):
+        raise ValueError(
+            'SNORM_DUMP_EVAL_PREDICTIONS must be 0 or 1, got %s'
+            % enabled
+        )
+    if not enabled:
+        return
+
+    prediction_dir = os.environ.get(
+        'SNORM_DUMP_EVAL_PREDICTIONS_DIR', ''
+    ).strip()
+    if not prediction_dir:
+        prediction_dir = os.path.join(output_dir, 'prediction_dumps')
+    tag = os.environ.get(
+        'SNORM_DUMP_EVAL_PREDICTIONS_TAG', 'eval'
+    ).strip() or 'eval'
+    dataset_name = str(dataset.dataset_name)
+    for separator in (os.sep, os.altsep, '/', '\\'):
+        if separator:
+            tag = tag.replace(separator, '_')
+            dataset_name = dataset_name.replace(separator, '_')
+    os.makedirs(prediction_dir, exist_ok=True)
+    dump_path = os.path.join(
+        prediction_dir,
+        '%s_%s_predictions.pkl' % (tag, dataset_name),
+    )
+    dump_predictions = _cpu_prediction_copy(predictions)
+    if len(dump_predictions) != len(predictions):
+        raise RuntimeError(
+            'Prediction dump sample count changed during CPU conversion'
+        )
+    with open(dump_path, 'wb') as stream:
+        pickle.dump(
+            dump_predictions, stream, protocol=pickle.HIGHEST_PROTOCOL
+        )
+    print(
+        '[EVAL PREDICTION DUMP] dataset=%s samples=%d path=%s'
+        % (dataset.dataset_name, len(predictions), dump_path)
+    )
 
 
 def _accumulate_predictions_from_multiple_gpus(predictions_per_gpu):
@@ -408,6 +474,7 @@ def do_evaluation(model, data_loader, device, types, output_dir, iteration=None,
     predictions = _accumulate_predictions_from_multiple_gpus(results_dict)
     if not is_main_process():
         return {}
+    _dump_eval_predictions(dataset, predictions, output_dir)
     if error_counts['saved'] > 0:
         print('Error images saved: {} -> {}'.format(error_counts['saved'], os.path.join(output_dir, 'error_analysis')))
     results = {}
