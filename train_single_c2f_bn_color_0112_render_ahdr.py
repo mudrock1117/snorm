@@ -1600,9 +1600,26 @@ def main(det_cfg, args):
             'SNORM_ADAPTIVE_STEPS_V1 must be 0 or 1, got %s'
             % _adaptive_steps_v1
         )
-    if _adaptive_steps_v1 and _inference_ablation_steps != 0:
+    try:
+        _adaptive_steps_v2 = int(os.environ.get(
+            'SNORM_ADAPTIVE_STEPS_V2', '0'
+        ))
+    except ValueError:
+        raise ValueError('SNORM_ADAPTIVE_STEPS_V2 must be 0 or 1')
+    if _adaptive_steps_v2 not in (0, 1):
+        raise ValueError(
+            'SNORM_ADAPTIVE_STEPS_V2 must be 0 or 1, got %s'
+            % _adaptive_steps_v2
+        )
+    if _adaptive_steps_v1 and _adaptive_steps_v2:
         raise RuntimeError(
             'SNORM_ADAPTIVE_STEPS_V1 and '
+            'SNORM_ADAPTIVE_STEPS_V2 are mutually exclusive'
+        )
+    if (_adaptive_steps_v1 or _adaptive_steps_v2) and (
+            _inference_ablation_steps != 0):
+        raise RuntimeError(
+            'SNORM_ADAPTIVE_STEPS_V1/V2 and '
             'SNORM_INFERENCE_STEP_ABLATION are mutually exclusive'
         )
     if _adaptive_steps_v1:
@@ -1613,6 +1630,37 @@ def main(det_cfg, args):
         os.environ['_SNORM_ADAPTIVE_STEPS_V1_ALLOWED'] = '1'
     else:
         os.environ.pop('_SNORM_ADAPTIVE_STEPS_V1_ALLOWED', None)
+    if _adaptive_steps_v2:
+        if not args.test_only:
+            raise RuntimeError(
+                'SNORM_ADAPTIVE_STEPS_V2 is allowed only with --test-only'
+            )
+        if os.environ.get('SNORM_ABLATION', 'full') != 'full':
+            raise RuntimeError(
+                'SNORM_ADAPTIVE_STEPS_V2 requires SNORM_ABLATION=full'
+            )
+        if int(os.environ.get('SNORM_STEPS', '6')) != 6:
+            raise RuntimeError(
+                'SNORM_ADAPTIVE_STEPS_V2 requires SNORM_STEPS=6'
+            )
+        if abs(float(os.environ.get('SNORM_RES_W', '0.6')) - 0.6) > 1e-12:
+            raise RuntimeError(
+                'SNORM_ADAPTIVE_STEPS_V2 requires SNORM_RES_W=0.6'
+            )
+        if os.environ.get('SNORM_STEP6_SRC', '5') != '5':
+            raise RuntimeError(
+                'SNORM_ADAPTIVE_STEPS_V2 requires SNORM_STEP6_SRC=5'
+            )
+        os.environ['_SNORM_ADAPTIVE_STEPS_V2_ALLOWED'] = '1'
+        print(
+            '[Adaptive Steps V2] enabled: low-D1 -> Step6, '
+            'high-D1 -> Step5; threshold=%.10g'
+            % float(os.environ.get(
+                'SNORM_ADAPTIVE_STEPS_THRESHOLD', '0.10'
+            ))
+        )
+    else:
+        os.environ.pop('_SNORM_ADAPTIVE_STEPS_V2_ALLOWED', None)
     if _inference_ablation_steps != 0:
         if not args.test_only:
             raise RuntimeError(
@@ -1644,10 +1692,10 @@ def main(det_cfg, args):
                 'SNORM_STEP6_ORACLE_AUDIT cannot be combined with '
                 'SNORM_INFERENCE_STEP_ABLATION'
             )
-        if _adaptive_steps_v1:
+        if _adaptive_steps_v1 or _adaptive_steps_v2:
             raise RuntimeError(
                 'SNORM_STEP6_ORACLE_AUDIT audits Official E2 only; disable '
-                'SNORM_ADAPTIVE_STEPS_V1'
+                'SNORM_ADAPTIVE_STEPS_V1/V2'
             )
         if dist_utils.get_world_size() != 1:
             raise RuntimeError(
@@ -1690,10 +1738,10 @@ def main(det_cfg, args):
                 'SNORM_STEP6_UTILITY_AUDIT cannot be combined with '
                 'SNORM_INFERENCE_STEP_ABLATION'
             )
-        if _adaptive_steps_v1:
+        if _adaptive_steps_v1 or _adaptive_steps_v2:
             raise RuntimeError(
                 'SNORM_STEP6_UTILITY_AUDIT currently audits Official E2 '
-                'only; disable SNORM_ADAPTIVE_STEPS_V1'
+                'only; disable SNORM_ADAPTIVE_STEPS_V1/V2'
             )
         if dist_utils.get_world_size() != 1:
             raise RuntimeError(
@@ -1722,10 +1770,10 @@ def main(det_cfg, args):
                 'SNORM_STEP6_SIGNAL_AUDIT cannot be combined with '
                 'SNORM_INFERENCE_STEP_ABLATION'
             )
-        if _adaptive_steps_v1:
+        if _adaptive_steps_v1 or _adaptive_steps_v2:
             raise RuntimeError(
                 'SNORM_STEP6_SIGNAL_AUDIT cannot be combined with '
-                'SNORM_ADAPTIVE_STEPS_V1'
+                'SNORM_ADAPTIVE_STEPS_V1/V2'
             )
         if os.environ.get('SNORM_ABLATION', 'full') != 'full':
             raise RuntimeError(
@@ -1841,10 +1889,10 @@ def main(det_cfg, args):
                 'SNORM_O1_O5_BLEND_ABLATION cannot be combined with '
                 'SNORM_INFERENCE_STEP_ABLATION'
             )
-        if _adaptive_steps_v1:
+        if _adaptive_steps_v1 or _adaptive_steps_v2:
             raise RuntimeError(
                 'SNORM_O1_O5_BLEND_ABLATION cannot be combined with '
-                'SNORM_ADAPTIVE_STEPS_V1'
+                'SNORM_ADAPTIVE_STEPS_V1/V2'
             )
         if _lambda_stat_ablation is not None:
             raise RuntimeError(
@@ -1914,7 +1962,8 @@ def main(det_cfg, args):
             raise RuntimeError(
                 'Source D1 calibration audit requires --test-only'
             )
-        if (_adaptive_steps_v1 or _inference_ablation_steps != 0
+        if (_adaptive_steps_v1 or _adaptive_steps_v2
+                or _inference_ablation_steps != 0
                 or _lambda_stat_ablation is not None
                 or _o1_o5_blend_alpha is not None
                 or _step6_utility_audit

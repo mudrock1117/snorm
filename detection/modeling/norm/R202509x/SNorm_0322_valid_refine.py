@@ -474,6 +474,43 @@ class SNorm(nn.Module):
         finally:
             os.close(append_fd)
 
+    def _record_adaptive_steps_v2(self, sample_ids, d1, threshold,
+                                  use_step5_mask):
+        """Append detached V2 Step5/Step6 routing decisions."""
+        d1_values = d1.detach().cpu().tolist()
+        use_step5_values = use_step5_mask.detach().cpu().tolist()
+        log_dir = os.environ.get(
+            'SNORM_ADAPTIVE_STEPS_LOG_DIR',
+            './debug/snorm_adaptive_steps_v2',
+        )
+        os.makedirs(log_dir, exist_ok=True)
+        csv_path = os.path.join(log_dir, 'adaptive_steps_v2.csv')
+        header = 'sample_id,d1,threshold,selected_step\n'
+        try:
+            header_fd = os.open(
+                csv_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL
+            )
+            try:
+                os.write(header_fd, header.encode('utf-8'))
+            finally:
+                os.close(header_fd)
+        except OSError as error:
+            if error.errno != errno.EEXIST:
+                raise
+
+        rows = []
+        for index, sample_id in enumerate(sample_ids):
+            selected_step = 5 if bool(use_step5_values[index]) else 6
+            rows.append('%s,%.10g,%.10g,%d\n' % (
+                sample_id, float(d1_values[index]), float(threshold),
+                selected_step,
+            ))
+        append_fd = os.open(csv_path, os.O_WRONLY | os.O_APPEND)
+        try:
+            os.write(append_fd, ''.join(rows).encode('utf-8'))
+        finally:
+            os.close(append_fd)
+
     @staticmethod
     def _normalized_l1_per_sample(output, base, eps=1e-6):
         reduce_dims = tuple(range(1, output.dim()))
@@ -1078,6 +1115,14 @@ class SNorm(nn.Module):
             _adaptive_steps_v1 = int(os.environ.get(
                 'SNORM_ADAPTIVE_STEPS_V1', '0'
             ))
+            try:
+                _adaptive_steps_v2 = int(os.environ.get(
+                    'SNORM_ADAPTIVE_STEPS_V2', '0'
+                ))
+            except ValueError:
+                raise ValueError(
+                    'SNORM_ADAPTIVE_STEPS_V2 must be 0 or 1'
+                )
             _adaptive_steps_log = int(os.environ.get(
                 'SNORM_ADAPTIVE_STEPS_LOG', '0'
             ))
@@ -1132,6 +1177,16 @@ class SNorm(nn.Module):
                     'SNORM_ADAPTIVE_STEPS_V1 must be 0 or 1, got %s'
                     % _adaptive_steps_v1
                 )
+            if _adaptive_steps_v2 not in (0, 1):
+                raise ValueError(
+                    'SNORM_ADAPTIVE_STEPS_V2 must be 0 or 1, got %s'
+                    % _adaptive_steps_v2
+                )
+            if _adaptive_steps_v1 and _adaptive_steps_v2:
+                raise RuntimeError(
+                    'SNORM_ADAPTIVE_STEPS_V1 and '
+                    'SNORM_ADAPTIVE_STEPS_V2 are mutually exclusive'
+                )
             if _adaptive_steps_log not in (0, 1):
                 raise ValueError(
                     'SNORM_ADAPTIVE_STEPS_LOG must be 0 or 1, got %s'
@@ -1181,10 +1236,10 @@ class SNorm(nn.Module):
                         'SNORM_STEP6_SIGNAL_AUDIT cannot be combined with '
                         'SNORM_INFERENCE_STEP_ABLATION'
                     )
-                if _adaptive_steps_v1:
+                if _adaptive_steps_v1 or _adaptive_steps_v2:
                     raise RuntimeError(
                         'SNORM_STEP6_SIGNAL_AUDIT cannot be combined with '
-                        'SNORM_ADAPTIVE_STEPS_V1'
+                        'SNORM_ADAPTIVE_STEPS_V1/V2'
                     )
                 if _normal_steps != 6:
                     raise RuntimeError(
@@ -1202,6 +1257,7 @@ class SNorm(nn.Module):
                     )
                 if (_inference_ablation_steps != 0
                         or _adaptive_steps_v1
+                        or _adaptive_steps_v2
                         or _lambda_stat_ablation is not None
                         or _o1_o5_blend_alpha is not None
                         or _step6_candidate_audit
@@ -1229,10 +1285,10 @@ class SNorm(nn.Module):
                         'SNORM_O1_O5_BLEND_ABLATION cannot be combined with '
                         'SNORM_INFERENCE_STEP_ABLATION'
                     )
-                if _adaptive_steps_v1:
+                if _adaptive_steps_v1 or _adaptive_steps_v2:
                     raise RuntimeError(
                         'SNORM_O1_O5_BLEND_ABLATION cannot be combined with '
-                        'SNORM_ADAPTIVE_STEPS_V1'
+                        'SNORM_ADAPTIVE_STEPS_V1/V2'
                     )
                 if _lambda_stat_ablation is not None:
                     raise RuntimeError(
@@ -1265,10 +1321,10 @@ class SNorm(nn.Module):
                         'Step6 candidate audit cannot be combined with '
                         'SNORM_INFERENCE_STEP_ABLATION'
                     )
-                if _adaptive_steps_v1:
+                if _adaptive_steps_v1 or _adaptive_steps_v2:
                     raise RuntimeError(
                         'Step6 candidate audit currently audits Official '
-                        'E2 only; disable SNORM_ADAPTIVE_STEPS_V1'
+                        'E2 only; disable SNORM_ADAPTIVE_STEPS_V1/V2'
                     )
                 if _normal_steps < 6:
                     raise RuntimeError(
@@ -1279,6 +1335,11 @@ class SNorm(nn.Module):
                     'SNORM_ADAPTIVE_STEPS_V1 and '
                     'SNORM_INFERENCE_STEP_ABLATION are mutually exclusive'
                 )
+            if _adaptive_steps_v2 and _inference_ablation_steps != 0:
+                raise RuntimeError(
+                    'SNORM_ADAPTIVE_STEPS_V2 and '
+                    'SNORM_INFERENCE_STEP_ABLATION are mutually exclusive'
+                )
             if _adaptive_steps_v1:
                 if (self.training or _ablation != 'full' or os.environ.get(
                         '_SNORM_ADAPTIVE_STEPS_V1_ALLOWED', '0') != '1'):
@@ -1287,6 +1348,18 @@ class SNorm(nn.Module):
                         'explicit --test-only full-AHDR evaluation path'
                     )
                 _steps = 5
+            elif _adaptive_steps_v2:
+                if (self.training or _ablation != 'full' or os.environ.get(
+                        '_SNORM_ADAPTIVE_STEPS_V2_ALLOWED', '0') != '1'):
+                    raise RuntimeError(
+                        'SNORM_ADAPTIVE_STEPS_V2 is allowed only by the '
+                        'explicit --test-only full-AHDR evaluation path'
+                    )
+                if _normal_steps < 6:
+                    raise RuntimeError(
+                        'SNORM_ADAPTIVE_STEPS_V2 requires SNORM_STEPS >= 6'
+                    )
+                _steps = 6
             elif _o1_o5_blend_alpha is not None:
                 _steps = 5
             elif _inference_ablation_steps != 0:
@@ -1356,6 +1429,8 @@ class SNorm(nn.Module):
                 _step6_utility_step5 = None
                 _step6_utility_step6 = None
                 _adaptive_step1_output = None
+                _adaptive_v2_step5_output = None
+                _adaptive_v2_step6_output = None
                 _blend_step1_output = (
                     output if _o1_o5_blend_alpha is not None else None
                 )
@@ -1363,8 +1438,9 @@ class SNorm(nn.Module):
                 _adaptive_continue_mask = None
                 _adaptive_threshold = None
                 _adaptive_log_sample_ids = None
-                if _adaptive_steps_v1:
-                    _adaptive_step1_output = output
+                if _adaptive_steps_v1 or _adaptive_steps_v2:
+                    if _adaptive_steps_v1:
+                        _adaptive_step1_output = output
                     _adaptive_threshold = float(os.environ.get(
                         'SNORM_ADAPTIVE_STEPS_THRESHOLD', '0.10'
                     ))
@@ -1460,6 +1536,8 @@ class SNorm(nn.Module):
                     _previous = output if (_diag is not None or _inference_audit) else None
                     _raw_render = self._legacy_render_tensor(feats_mem[4], output, feats_mem[3])
                     output = _raw_render * _res_w + save_im0 * (1 - _res_w)
+                    if _adaptive_steps_v2:
+                        _adaptive_v2_step5_output = output
                     if _step6_reference_capture:
                         _step6_utility_step5 = output.detach()
                     if _inference_audit:
@@ -1512,6 +1590,8 @@ class SNorm(nn.Module):
                     output = _raw_render * _res_w + save_im0 * (1 - _res_w)
                     _output_before_structure = output if _inference_audit else None
                     output = self._apply_structure_guidance(save_im0, output)
+                    if _adaptive_steps_v2:
+                        _adaptive_v2_step6_output = output
                     if _step6_reference_capture:
                         _step6_utility_step6 = output.detach()
                     if _inference_audit:
@@ -1526,6 +1606,28 @@ class SNorm(nn.Module):
                         )
                     if _do_debug:
                         _all_steps[6] = output.clone()
+
+                if _adaptive_steps_v2:
+                    if (_adaptive_v2_step5_output is None
+                            or _adaptive_v2_step6_output is None):
+                        raise RuntimeError(
+                            'SNORM_ADAPTIVE_STEPS_V2 requires pure '
+                            'Step5 and Step6 outputs'
+                        )
+                    _adaptive_v2_mask_view = _adaptive_continue_mask.view(
+                        _adaptive_continue_mask.size(0),
+                        *([1] * (output.dim() - 1))
+                    )
+                    output = torch.where(
+                        _adaptive_v2_mask_view,
+                        _adaptive_v2_step5_output,
+                        _adaptive_v2_step6_output,
+                    )
+                    if _adaptive_steps_log:
+                        self._record_adaptive_steps_v2(
+                            _adaptive_log_sample_ids, _adaptive_d1,
+                            _adaptive_threshold, _adaptive_continue_mask,
+                        )
 
                 if _do_debug:
                     import pickle
