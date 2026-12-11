@@ -67,11 +67,15 @@ class SmoothedValue(object):
 
     @property
     def max(self):
-        return max(self.deque)
+        if not self.deque:
+            return 0.0
+        return float(max(self.deque))
 
     @property
     def value(self):
-        return self.deque[-1]
+        if not self.deque:
+            return 0.0
+        return float(self.deque[-1])
 
     def __str__(self):
         return self.fmt.format(
