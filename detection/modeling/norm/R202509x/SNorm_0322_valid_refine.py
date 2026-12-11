@@ -152,6 +152,49 @@ class _CDFKDJointRenderRecompute(torch.autograd.Function):
         return tuple(input_grads) + (None,) + tuple(param_grads)
 
 
+class AdaptiveSourceAppearanceNormalizer(nn.Module):
+    """Bounded 471-parameter appearance correction in [0, 1]."""
+
+    def __init__(self, epsilon=0.05):
+        super().__init__()
+        self.epsilon = float(epsilon)
+        self.global_branch = nn.Sequential(
+            nn.AdaptiveAvgPool2d(1),
+            nn.Conv2d(3, 16, 1, bias=True),
+            nn.ReLU(inplace=False),
+            nn.Conv2d(16, 10, 1, bias=True),
+        )
+        self.local_branch = nn.Sequential(
+            nn.Conv2d(3, 3, 3, padding=1, groups=3, bias=True),
+            nn.Conv2d(3, 12, 1, bias=True),
+            nn.ReLU(inplace=False),
+            nn.Conv2d(12, 12, 3, padding=1, groups=12, bias=True),
+            nn.Conv2d(12, 3, 1, bias=True),
+        )
+        nn.init.zeros_(self.global_branch[-1].weight)
+        nn.init.zeros_(self.global_branch[-1].bias)
+        nn.init.constant_(self.global_branch[-1].bias[9], -4.0)
+        nn.init.zeros_(self.local_branch[-1].weight)
+        nn.init.zeros_(self.local_branch[-1].bias)
+
+    def forward(self, image):
+        params = self.global_branch(image)
+        exposure = 0.25 * torch.tanh(params[:, 0:1])
+        contrast = 1.0 + 0.25 * torch.tanh(params[:, 1:2])
+        gamma = torch.exp(0.25 * torch.tanh(params[:, 2:3]))
+        gain = 1.0 + 0.15 * torch.tanh(params[:, 3:6])
+        bias = 0.05 * torch.tanh(params[:, 6:9])
+        alpha = torch.sigmoid(params[:, 9:10])
+        tone = torch.clamp(image + exposure, 0.0, 1.0)
+        tone = torch.pow(tone.clamp(min=1e-6), gamma)
+        mean = tone.mean(dim=(2, 3), keepdim=True)
+        tone = (tone - mean) * contrast + mean
+        tone = torch.clamp(tone * gain + bias, 0.0, 1.0)
+        residual = self.epsilon * torch.tanh(self.local_branch(image))
+        restored = torch.clamp(tone + residual, 0.0, 1.0)
+        return (1.0 - alpha) * image + alpha * restored
+
+
 class SNorm(nn.Module):
     """
     0318-op 版本：
@@ -213,6 +256,20 @@ class SNorm(nn.Module):
         self.weight_gen_unet2 = GatedScore_SV8(3, 1)
 
         self.render_net = AHDR(3, 64)
+
+        self._input_normalizer = os.environ.get(
+            'SNORM_INPUT_NORMALIZER', 'legacy'
+        ).strip().lower()
+        if self._input_normalizer not in ('legacy', 'asan'):
+            raise ValueError(
+                'SNORM_INPUT_NORMALIZER must be legacy or asan, got %s'
+                % self._input_normalizer
+            )
+        self.asan = None
+        if self._input_normalizer == 'asan':
+            self.asan = AdaptiveSourceAppearanceNormalizer(
+                epsilon=float(os.environ.get('SNORM_ASAN_EPSILON', '0.05'))
+            )
 
         # D4: E2-preserving final residual adapter.
         # It is applied only after the complete legacy multi-step AHDR path.
@@ -599,6 +656,136 @@ class SNorm(nn.Module):
     def reset_ema(self):
         self.alpha_ba.data.fill_(1.0)
         self.alpha_bu.data.zero_()
+
+    def _apply_input_normalizer(self, feats, legacy_ema=0.0):
+        if self._input_normalizer == 'legacy':
+            return self.user_norm_v2(
+                feats, mode=0, kernel_sz_set=[1, 1],
+                w_a=1.0, w_u=1.0, ema=legacy_ema,
+            )
+        if self.asan is None:
+            raise RuntimeError('ASAN input normalizer is not initialized')
+        return self.norm_forward(self.asan(self.norm_back(feats)))
+
+    @staticmethod
+    def _asan_ssim_loss(prediction, target, eps=1e-6):
+        mu_x = F.avg_pool2d(prediction, 3, 1, 1)
+        mu_y = F.avg_pool2d(target, 3, 1, 1)
+        sigma_x = F.avg_pool2d(prediction * prediction, 3, 1, 1) - mu_x * mu_x
+        sigma_y = F.avg_pool2d(target * target, 3, 1, 1) - mu_y * mu_y
+        sigma_xy = F.avg_pool2d(prediction * target, 3, 1, 1) - mu_x * mu_y
+        c1, c2 = 0.01 ** 2, 0.03 ** 2
+        numerator = ((2.0 * mu_x * mu_y + c1)
+                     * (2.0 * sigma_xy + c2))
+        denominator = ((mu_x * mu_x + mu_y * mu_y + c1)
+                       * (sigma_x + sigma_y + c2) + eps)
+        return 1.0 - (numerator / denominator).mean()
+
+    @staticmethod
+    def _asan_edge_loss(prediction, target):
+        return (
+            F.l1_loss(
+                prediction[:, :, :, 1:] - prediction[:, :, :, :-1],
+                target[:, :, :, 1:] - target[:, :, :, :-1],
+            )
+            + F.l1_loss(
+                prediction[:, :, 1:, :] - prediction[:, :, :-1, :],
+                target[:, :, 1:, :] - target[:, :, :-1, :],
+            )
+        )
+
+    @staticmethod
+    def _asan_smooth_field(image, minimum, maximum):
+        noise = torch.rand(
+            image.size(0), 1, max(2, image.size(2) // 32),
+            max(2, image.size(3) // 32),
+            device=image.device, dtype=image.dtype,
+        )
+        field = F.interpolate(
+            noise, size=image.shape[-2:], mode='bilinear',
+            align_corners=False,
+        )
+        return minimum + (maximum - minimum) * field
+
+    def _asan_degrade_source(self, clean, mode):
+        if mode == 'mixed':
+            names = ('haze', 'low_light', 'color', 'contrast')
+            order = torch.randperm(len(names))[:2]
+            first_name = names[int(order[0].item())]
+            second_name = names[int(order[1].item())]
+            first, _ = self._asan_degrade_source(clean, first_name)
+            second, _ = self._asan_degrade_source(first, second_name)
+            return second, 'mixed_{}_{}'.format(first_name, second_name)
+        rand = lambda channels=1: torch.rand(
+            clean.size(0), channels, 1, 1,
+            device=clean.device, dtype=clean.dtype,
+        )
+        if mode == 'haze':
+            transmission = self._asan_smooth_field(clean, 0.35, 0.90)
+            atmosphere = 0.70 + 0.30 * rand(3)
+            degraded = clean * transmission + atmosphere * (1.0 - transmission)
+        elif mode == 'low_light':
+            exposure = 0.20 + 0.55 * rand()
+            gamma = 1.30 + 1.20 * rand()
+            illumination = self._asan_smooth_field(clean, 0.55, 1.0)
+            color = 0.80 + 0.40 * rand(3)
+            degraded = (
+                torch.pow(clean.clamp(min=1e-6), gamma)
+                * exposure * illumination * color
+            )
+            degraded = degraded + torch.randn_like(clean) * (0.02 * rand())
+        elif mode == 'color':
+            degraded = (
+                clean * (0.70 + 0.60 * rand(3))
+                * (0.65 + 0.70 * rand())
+                + (-0.10 + 0.20 * rand(3))
+            )
+        elif mode == 'contrast':
+            factor = 0.45 + 0.50 * rand()
+            mean = clean.mean(dim=(2, 3), keepdim=True)
+            degraded = mean + factor * (clean - mean)
+        else:
+            raise ValueError(
+                'SNORM_ASAN_DEGRADATION must be haze, low_light, color, '
+                'contrast, or mixed; got %s' % mode
+            )
+        return torch.clamp(degraded, 0.0, 1.0), mode
+
+    def asan_training_objective(self, feats):
+        if self.asan is None or self._input_normalizer != 'asan':
+            raise RuntimeError(
+                'ASAN_A0 objective requires SNORM_INPUT_NORMALIZER=asan'
+            )
+        clean = self.norm_back(feats).detach()
+        degraded, sampled_mode = self._asan_degrade_source(
+            clean,
+            os.environ.get('SNORM_ASAN_DEGRADATION', 'mixed').strip().lower(),
+        )
+        restored = self.asan(degraded)
+        identity = self.asan(clean)
+        loss_rec = F.l1_loss(restored, clean)
+        loss_ssim = self._asan_ssim_loss(restored, clean)
+        loss_edge = self._asan_edge_loss(restored, clean)
+        loss_identity = F.l1_loss(identity, clean)
+        losses = {
+            'asan_rec': loss_rec,
+            'asan_ssim': float(os.environ.get(
+                'SNORM_ASAN_LAMBDA_SSIM', '0.2'
+            )) * loss_ssim,
+            'asan_edge': float(os.environ.get(
+                'SNORM_ASAN_LAMBDA_EDGE', '0.1'
+            )) * loss_edge,
+            'asan_identity': float(os.environ.get(
+                'SNORM_ASAN_LAMBDA_ID', '0.5'
+            )) * loss_identity,
+        }
+        return losses, {
+            'degradation': sampled_mode,
+            'loss_rec': loss_rec.detach(),
+            'loss_ssim': loss_ssim.detach(),
+            'loss_edge': loss_edge.detach(),
+            'loss_identity': loss_identity.detach(),
+        }
 
     def forward(self, feats, use_moe=False, use_moe_fusion=False, moe_mode=0, moe_mark=None, targets=None, force_eval_render=False, d1_det_checkpoint=False, cdfkd_joint_checkpoint=False):
         self._d1_det_checkpoint_active = bool(d1_det_checkpoint)
@@ -1019,7 +1206,7 @@ class SNorm(nn.Module):
         else:
             _ablation = os.environ.get('SNORM_ABLATION', 'full')
 
-            feats_0 = self.user_norm_v2(feats, mode=0, kernel_sz_set=[1,1], w_a=1.0, w_u=1.0, ema=0.0)
+            feats_0 = self._apply_input_normalizer(feats, legacy_ema=0.0)
             save_im0 = feats_0.clone()
 
             _kernel_mode = os.environ.get('SNORM_KERNEL_MODE', 'default')

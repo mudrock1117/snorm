@@ -242,7 +242,8 @@ a3_controller=None):
     update_tp_matrix_internal = det_cfg.MODEL.MODE.UPDATE_TP_MATRIX_INTERNAL
 
     ###
-    target_loader_iter = iter(target_loader)
+    target_loader_iter = (iter(target_loader)
+                          if target_loader is not None else None)
     for images, img_metas, targets, sc_images, sc_trans, tr_images, tr_trans, g_masks in metric_logger.log_every(train_loader, print_freq, header):
         if global_end:
              break
@@ -270,16 +271,16 @@ a3_controller=None):
             )
             images, _c1_stats = _c1_augment(images, img_metas, s_targets)
         
-        try:
-            t_images, t_img_metas, t_targets, t_sc_images, t_sc_trans, t_tr_images, t_tr_trans, t_g_masks = next(target_loader_iter)
-        except StopIteration:
-            target_loader_iter = iter(target_loader)
-            t_images, t_img_metas, t_targets, t_sc_images, t_sc_trans, t_tr_images, t_tr_trans, t_g_masks = next(target_loader_iter)
-        
-        t_images = t_images.to(device)
-        t_sc_images = t_sc_images.to(device)
-        #t_tr_images = t_tr_images.to(device)
-        t_g_masks = t_g_masks.to(device)
+        if target_loader_iter is not None:
+            try:
+                t_images, t_img_metas, t_targets, t_sc_images, t_sc_trans, t_tr_images, t_tr_trans, t_g_masks = next(target_loader_iter)
+            except StopIteration:
+                target_loader_iter = iter(target_loader)
+                t_images, t_img_metas, t_targets, t_sc_images, t_sc_trans, t_tr_images, t_tr_trans, t_g_masks = next(target_loader_iter)
+            t_images = t_images.to(device)
+            t_sc_images = t_sc_images.to(device)
+            #t_tr_images = t_tr_images.to(device)
+            t_g_masks = t_g_masks.to(device)
         
         if det_cfg.MODEL.MODE.TRAIN_PROCESS == 'S0':
             #print(global_step)
@@ -296,7 +297,32 @@ a3_controller=None):
                 torch.cuda.empty_cache()
             else:
                 _exp_loop = os.environ.get('SNORM_EXPERIMENT', 'E0')
-                if _exp_loop == 'B2':
+                if _exp_loop == 'ASAN_A0':
+                    loss_dict_as, outputs_as = model_det(
+                        images, img_metas, s_targets,
+                        mode_training=18, step_iter=global_step,
+                        is_update=False,
+                    )
+                    total_as = sum(loss_dict_as.values())
+                    total_as.backward()
+                    metric_logger.update(det_loss_s=total_as)
+                    if (dist_utils.is_main_process()
+                            and global_step % max(1, print_freq) == 0):
+                        _as = outputs_as['asan_a0']
+                        print(
+                            '[ASAN A0 TRAIN] step={} degradation={} '
+                            'rec={:.6f} ssim={:.6f} edge={:.6f} id={:.6f}'
+                            .format(
+                                global_step, _as['degradation'],
+                                float(_as['loss_rec'].item()),
+                                float(_as['loss_ssim'].item()),
+                                float(_as['loss_edge'].item()),
+                                float(_as['loss_identity'].item()),
+                            )
+                        )
+                    del total_as, loss_dict_as, outputs_as
+                    torch.cuda.empty_cache()
+                elif _exp_loop == 'B2':
                     loss_dict_det, outputs_det = model_det(
                         images, img_metas, s_targets,
                         mode_training=14,
@@ -2075,6 +2101,71 @@ def main(det_cfg, args):
         )
     else:
         os.environ.pop('_SNORM_RAW_FRCNN_EVAL_ALLOWED', None)
+
+    _experiment_name = os.environ.get('SNORM_EXPERIMENT', 'E0')
+    _input_normalizer = os.environ.get(
+        'SNORM_INPUT_NORMALIZER', 'legacy'
+    ).strip().lower()
+    if _input_normalizer not in ('legacy', 'asan'):
+        raise ValueError(
+            'SNORM_INPUT_NORMALIZER must be legacy or asan, got %s'
+            % _input_normalizer
+        )
+    _asan_a0 = _experiment_name == 'ASAN_A0'
+    _asan_a0_training = _asan_a0 and not args.test_only
+    if _asan_a0 or _input_normalizer == 'asan':
+        if not _asan_a0 or _input_normalizer != 'asan':
+            raise RuntimeError(
+                'ASAN requires SNORM_EXPERIMENT=ASAN_A0 and '
+                'SNORM_INPUT_NORMALIZER=asan'
+            )
+        _asan_conflicts = []
+        if _adaptive_steps_v1:
+            _asan_conflicts.append('SNORM_ADAPTIVE_STEPS_V1')
+        if _adaptive_steps_v2:
+            _asan_conflicts.append('SNORM_ADAPTIVE_STEPS_V2')
+        if _source_d1_calibration_audit:
+            _asan_conflicts.append('SNORM_SOURCE_D1_CALIBRATION_AUDIT')
+        if _inference_ablation_steps != 0:
+            _asan_conflicts.append('SNORM_INFERENCE_STEP_ABLATION')
+        if _step6_utility_audit:
+            _asan_conflicts.append('SNORM_STEP6_UTILITY_AUDIT')
+        if _step6_oracle_audit:
+            _asan_conflicts.append('SNORM_STEP6_ORACLE_AUDIT')
+        if _step6_signal_audit:
+            _asan_conflicts.append('SNORM_STEP6_SIGNAL_AUDIT')
+        if _raw_frcnn_eval:
+            _asan_conflicts.append('SNORM_RAW_FRCNN_EVAL')
+        if os.environ.get('SNORM_INFERENCE_AUDIT', '0') == '1':
+            _asan_conflicts.append('SNORM_INFERENCE_AUDIT')
+        if _lambda_stat_ablation is not None:
+            _asan_conflicts.append('SNORM_LAMBDA_STAT_ABLATION')
+        if _o1_o5_blend_alpha is not None:
+            _asan_conflicts.append('SNORM_O1_O5_BLEND_ABLATION')
+        if os.environ.get('SNORM_ABLATION', 'full') != 'full':
+            _asan_conflicts.append('SNORM_ABLATION')
+        if _asan_conflicts:
+            raise RuntimeError(
+                'ASAN_A0 conflicts with: %s' % ', '.join(_asan_conflicts)
+            )
+        if _asan_a0_training:
+            if list(det_cfg.DATASETS.TRAINS) != ['bdd_daytime_clear_train']:
+                raise RuntimeError(
+                    'ASAN_A0 training requires only '
+                    'bdd_daytime_clear_train; got %s'
+                    % list(det_cfg.DATASETS.TRAINS)
+                )
+            print('[ASAN A0] enabled')
+            print('[ASAN A0] source-only training')
+            print('[ASAN A0] trainable: ASAN only')
+            print('[ASAN A0] frozen: AHDR / detector / legacy SNorm')
+        if args.test_only and (
+                int(os.environ.get('SNORM_STEPS', '6')) != 6
+                or os.environ.get('SNORM_STEP6_SRC', '5') != '5'):
+            raise RuntimeError(
+                'ASAN_A0 evaluation requires fixed original Step6'
+            )
+
     _step6_candidate_audit = bool(
         _step6_utility_audit or _step6_oracle_audit
     )
@@ -2088,8 +2179,11 @@ def main(det_cfg, args):
     if not args.test_only:
         train_loader = build_data_loaders(det_cfg.DATASETS.TRAINS, transforms=det_cfg.INPUT.TRANSFORMS_TRAIN, is_train=True, distributed=args.distributed,
                                       batch_size=det_cfg.SOLVER.BATCH_SIZE, num_workers=det_cfg.DATALOADER.NUM_WORKERS, shuffle=False)
-        target_loader = build_data_loaders(det_cfg.DATASETS.TARGETS, transforms=det_cfg.INPUT.TRANSFORMS_TRAIN, is_train=True, distributed=args.distributed,
-                                       batch_size=det_cfg.SOLVER.BATCH_SIZE, num_workers=0, shuffle=True)
+        if _asan_a0_training:
+            target_loader = None
+        else:
+            target_loader = build_data_loaders(det_cfg.DATASETS.TARGETS, transforms=det_cfg.INPUT.TRANSFORMS_TRAIN, is_train=True, distributed=args.distributed,
+                                           batch_size=det_cfg.SOLVER.BATCH_SIZE, num_workers=0, shuffle=True)
         if os.environ.get('SNORM_EXPERIMENT', 'E0') in ('B1', 'B2', 'C1', 'C2', 'C3', 'C3V2'):
             _configured_batch = int(det_cfg.SOLVER.BATCH_SIZE)
             _loader_batch = int(train_loader.batch_sampler.batch_size)
@@ -2132,6 +2226,9 @@ def main(det_cfg, args):
                 'Source D1 calibration requires exactly one source loader'
             )
         source_calibration_loader = source_loaders[0]
+    elif _asan_a0_training:
+        # Strict SDG: never construct Fog/Night loaders during A0 training.
+        test_loaders = []
     else:
         test_loaders = build_data_loaders(
             det_cfg.DATASETS.TESTS,
@@ -2486,7 +2583,37 @@ def main(det_cfg, args):
                 'SNORM_EXPERIMENT', 'E0'
             )
 
-            if _experiment == 'D4':
+            if _experiment == 'ASAN_A0':
+                _asan_missing = set(
+                    'teacher.proj_norm.asan.' + name
+                    for name in
+                    model_without_ddp.teacher.proj_norm.asan.state_dict().keys()
+                )
+                _asan_optional_legacy = {
+                    'teacher.proj_norm.d4_adapter.0.weight',
+                    'teacher.proj_norm.d4_adapter.0.bias',
+                    'teacher.proj_norm.d4_adapter.2.weight',
+                    'teacher.proj_norm.d4_adapter.2.bias',
+                }
+                _missing = set(_incompatible.missing_keys)
+                _unexpected = set(_incompatible.unexpected_keys)
+                if ((bool(_missing & _asan_missing)
+                         and not _asan_missing.issubset(_missing))
+                        or not _missing.issubset(
+                            _asan_missing | _asan_optional_legacy
+                        )
+                        or _unexpected):
+                    raise RuntimeError(
+                        'ASAN_A0 base checkpoint incompatibility: '
+                        'missing=%s unexpected=%s'
+                        % (sorted(_missing), sorted(_unexpected))
+                    )
+                print(
+                    '[ASAN A0 CHECKPOINT] base model loaded; '
+                    'ASAN is the only permitted new module'
+                )
+
+            elif _experiment == 'D4':
                 _allowed_missing = {
                     'teacher.proj_norm.d4_adapter.0.weight',
                     'teacher.proj_norm.d4_adapter.0.bias',
@@ -2601,6 +2728,45 @@ def main(det_cfg, args):
                 '[RAW FRCNN EVAL] checkpoint groups verified: '
                 'backbone_0..3 / rpn_eval / box_head_eval'
             )
+        if _asan_a0 and args.test_only:
+            _asan_checkpoint_path = os.environ.get(
+                'SNORM_ASAN_CHECKPOINT', ''
+            ).strip()
+            if not _asan_checkpoint_path:
+                raise RuntimeError(
+                    'ASAN_A0 evaluation requires SNORM_ASAN_CHECKPOINT'
+                )
+            _asan_checkpoint = torch.load(
+                _asan_checkpoint_path, map_location='cpu'
+            )
+            _asan_state_all = (
+                _asan_checkpoint['model']
+                if 'model' in _asan_checkpoint else _asan_checkpoint
+            )
+            _asan_prefix = 'teacher.proj_norm.asan.'
+            _asan_state = {
+                key[len(_asan_prefix):]: value
+                for key, value in _asan_state_all.items()
+                if key.startswith(_asan_prefix)
+            }
+            _asan_expected = set(
+                model_without_ddp.teacher.proj_norm.asan.state_dict().keys()
+            )
+            if set(_asan_state.keys()) != _asan_expected:
+                raise RuntimeError(
+                    'ASAN checkpoint keys mismatch: missing=%s unexpected=%s'
+                    % (
+                        sorted(_asan_expected - set(_asan_state.keys())),
+                        sorted(set(_asan_state.keys()) - _asan_expected),
+                    )
+                )
+            model_without_ddp.teacher.proj_norm.asan.load_state_dict(
+                _asan_state, strict=True
+            )
+            print(
+                '[ASAN A0 CHECKPOINT] loaded ASAN-only parameters from %s'
+                % _asan_checkpoint_path
+            )
         print('checkpoint load completed')
         if (
                 os.environ.get('SNORM_EXPERIMENT', 'E0') == 'CDFKD'
@@ -2616,6 +2782,10 @@ def main(det_cfg, args):
         if _raw_frcnn_eval:
             raise RuntimeError(
                 'SNORM_RAW_FRCNN_EVAL requires a pretrained checkpoint'
+            )
+        if _asan_a0:
+            raise RuntimeError(
+                'ASAN_A0 requires the base R1 checkpoint via --resume'
             )
         print('WARNING: no pretrained checkpoint; using random initialization')
     
@@ -2989,6 +3159,55 @@ def main(det_cfg, args):
                       [(name, _count(module.parameters()))
                        for name, module in _cdfkd_adapters]
                   )
+                  a3_controller = None
+
+              elif _exp == 'ASAN_A0':
+                  for _parameter in model_without_ddp.parameters():
+                      _parameter.requires_grad_(False)
+                  _asan_module = _teacher.proj_norm.asan
+                  if _asan_module is None:
+                      raise RuntimeError(
+                          'ASAN_A0 requires initialized ASAN module'
+                      )
+                  for _parameter in _asan_module.parameters():
+                      _parameter.requires_grad_(True)
+                  _asan_parameters = list(_asan_module.parameters())
+                  _asan_count = _count(_asan_parameters)
+                  _total_count = _count(model_without_ddp.parameters())
+                  _asan_names = [
+                      name for name, parameter in
+                      model_without_ddp.named_parameters()
+                      if parameter.requires_grad
+                  ]
+                  if (not _asan_names or any(
+                          not name.startswith('teacher.proj_norm.asan.')
+                          for name in _asan_names)):
+                      raise RuntimeError(
+                          '[ASAN A0] trainable parameters are not ASAN-only: %s'
+                          % _asan_names
+                      )
+                  _asan_lr = float(os.environ.get(
+                      'SNORM_ASAN_LR', str(_base_lr)
+                  ))
+                  print('[ASAN A0] ASAN trainable parameters:', _asan_count)
+                  print('[ASAN A0] total model parameters:', _total_count)
+                  print(
+                      '[ASAN A0] degradation mode:',
+                      os.environ.get('SNORM_ASAN_DEGRADATION', 'mixed')
+                  )
+                  print(
+                      '[ASAN A0] loss weights: rec=1.0 ssim={} edge={} id={}'
+                      .format(
+                          os.environ.get('SNORM_ASAN_LAMBDA_SSIM', '0.2'),
+                          os.environ.get('SNORM_ASAN_LAMBDA_EDGE', '0.1'),
+                          os.environ.get('SNORM_ASAN_LAMBDA_ID', '0.5'),
+                      )
+                  )
+                  model_paramters += [{
+                      'params': _asan_parameters,
+                      'lr': _asan_lr,
+                      'name': 'asan_a0',
+                  }]
                   a3_controller = None
 
               elif _exp in ('D1', 'D2', 'D3'):
@@ -3445,7 +3664,9 @@ def main(det_cfg, args):
 
     metrics_writers = {}
     if dist_utils.is_main_process():
-        test_dataset_names = [loader.dataset.dataset_name for loader in test_loaders]
+        test_dataset_names = [
+            loader.dataset.dataset_name for loader in (test_loaders or [])
+        ]
         for dataset_name in test_dataset_names:
             metrics_writers[dataset_name] = SummaryWriter(os.path.join(work_dir, 'metrics', dataset_name))
 
@@ -3464,7 +3685,8 @@ def main(det_cfg, args):
               
         if args.distributed:
             train_loader.batch_sampler.sampler.set_epoch(epoch)
-            target_loader.batch_sampler.sampler.set_epoch(epoch)
+            if target_loader is not None:
+                target_loader.batch_sampler.sampler.set_epoch(epoch)
 
         def test_func():
             global best_mAP, current_foggy_mAP, current_night_mAP
@@ -3547,15 +3769,19 @@ def main(det_cfg, args):
  
         #if epoch> 0 and epoch % 4 ==0:
         if (epoch > -1
-                and os.environ.get('SNORM_EXPERIMENT', 'E0') not in ('D1', 'CDFKD')):
+                and os.environ.get('SNORM_EXPERIMENT', 'E0')
+                not in ('D1', 'CDFKD', 'ASAN_A0')):
             updated = test_func()
             if updated:
                 save_func('best.pth', 'sum_mAP: {:.4f} (foggy: {:.4f}, night: {:.4f})'.format(best_mAP, current_foggy_mAP, current_night_mAP))
             print('Best sum mAP: {:.4f} (foggy: {:.4f}, night: {:.4f})'.format(best_mAP, current_foggy_mAP, current_night_mAP))
             
-        #if epoch > 10:
-        if (epoch > -1
-                and os.environ.get('SNORM_EXPERIMENT', 'E0') not in ('D1', 'CDFKD')):
+        # ASAN_A0 selection is source-only: fixed epoch, never target mAP.
+        if os.environ.get('SNORM_EXPERIMENT', 'E0') == 'ASAN_A0':
+            save_func('asan_epoch_{:02d}.pth'.format(epoch))
+        elif (epoch > -1
+                and os.environ.get('SNORM_EXPERIMENT', 'E0')
+                not in ('D1', 'CDFKD')):
             if os.environ.get('SNORM_EXPERIMENT', 'E0') == 'C3V2':
                 save_func('model_epoch_latest.pth')
             else:

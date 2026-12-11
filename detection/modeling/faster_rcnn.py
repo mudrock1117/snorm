@@ -157,8 +157,18 @@ class FasterRCNN(nn.Module):
             self.use_moe_test = use_moe
             self.use_moe_fusion_test = use_moe_fusion
 
+            ########ASAN A0 source-only restoration training########
+            if mode_training == 18:
+                if os.environ.get('SNORM_EXPERIMENT', 'E0') != 'ASAN_A0':
+                    raise RuntimeError('mode_training=18 requires ASAN_A0')
+                asan_losses, asan_stats = (
+                    self.teacher.proj_norm.asan_training_objective(tc_images)
+                )
+                loss_dict.update(asan_losses)
+                outputs['asan_a0'] = asan_stats
+
             ########only detection########
-            if mode_training == 0:
+            elif mode_training == 0:
                 if stsc_trans is not None:
                     tc_images, img_metas, targets_, _ = self.tranformer_target(tc_images, stsc_images, img_metas, targets_, stsc_trans, None, vis=False)
 
