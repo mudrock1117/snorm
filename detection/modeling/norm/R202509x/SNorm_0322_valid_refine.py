@@ -165,10 +165,10 @@ class AdaptiveSourceAppearanceNormalizer(nn.Module):
             nn.Conv2d(16, 10, 1, bias=True),
         )
         self.local_branch = nn.Sequential(
-            nn.Conv2d(3, 3, 3, padding=1, groups=3, bias=True),
+            nn.Conv2d(3, 3, 3, padding=1, bias=True),
             nn.Conv2d(3, 12, 1, bias=True),
             nn.ReLU(inplace=False),
-            nn.Conv2d(12, 12, 3, padding=1, groups=12, bias=True),
+            nn.Conv2d(12, 12, 3, padding=1, bias=True),
             nn.Conv2d(12, 3, 1, bias=True),
         )
         # Tiny final projections preserve the near-identity start while
@@ -180,8 +180,36 @@ class AdaptiveSourceAppearanceNormalizer(nn.Module):
         nn.init.normal_(self.local_branch[-1].weight, mean=0.0, std=1e-4)
         nn.init.zeros_(self.local_branch[-1].bias)
 
+    def _debug_tensor(self, number, label, tensor):
+        if not getattr(self, '_debug_trace_active', False):
+            return
+        detached = tensor.detach()
+        if torch.isnan(detached).any() or torch.isinf(detached).any():
+            raise RuntimeError(
+                '[ASAN DEBUG] non-finite tensor at {} {}'.format(
+                    number, label
+                )
+            )
+        print(
+            '[ASAN DEBUG] {} {} shape={} dtype={} device={} '
+            'contiguous={} min={:.6f} max={:.6f} mean={:.6f}'.format(
+                number, label, tuple(detached.shape), detached.dtype,
+                detached.device, detached.is_contiguous(),
+                float(detached.min().item()),
+                float(detached.max().item()),
+                float(detached.float().mean().item()),
+            ),
+            flush=True,
+        )
+        if (os.environ.get('SNORM_ASAN_DEBUG_SYNC', '0') == '1'
+                and detached.is_cuda):
+            torch.cuda.synchronize()
+
     def forward(self, image):
-        params = self.global_branch(image)
+        debug = getattr(self, '_debug_trace_active', False)
+        if debug:
+            print('[ASAN DEBUG] 05 ASAN forward begin', flush=True)
+        params = self.global_branch(image.contiguous())
         exposure = 0.25 * torch.tanh(params[:, 0:1])
         contrast = 1.0 + 0.25 * torch.tanh(params[:, 1:2])
         gamma = torch.exp(0.25 * torch.tanh(params[:, 2:3]))
@@ -194,9 +222,17 @@ class AdaptiveSourceAppearanceNormalizer(nn.Module):
         mean = tone.mean(dim=(2, 3), keepdim=True)
         tone = (tone - mean) * contrast + mean
         tone = torch.clamp(tone * gain + bias, 0.0, 1.0)
-        residual = self.epsilon * torch.tanh(self.local_branch(image))
+        self._debug_tensor(6, 'global branch complete', tone)
+        residual = self.epsilon * torch.tanh(
+            self.local_branch(image.contiguous())
+        )
+        self._debug_tensor(7, 'local branch complete', residual)
         restored = torch.clamp(tone + residual, 0.0, 1.0)
-        return (1.0 - alpha) * image + alpha * restored
+        output = (1.0 - alpha) * image + alpha * restored
+        if debug:
+            self._debug_tensor(8, 'alpha', alpha)
+            self._debug_tensor(8, 'gate/fusion complete', output)
+        return output
 
 
 class SNorm(nn.Module):
@@ -760,18 +796,64 @@ class SNorm(nn.Module):
             raise RuntimeError(
                 'ASAN_A0 objective requires SNORM_INPUT_NORMALIZER=asan'
             )
-        clean = self.norm_back(feats).detach()
-        degraded, sampled_mode = self._asan_degrade_source(
-            clean,
-            os.environ.get('SNORM_ASAN_DEGRADATION', 'mixed').strip().lower(),
-        )
+        debug = not getattr(self, '_asan_debug_objective_seen', False)
+        sync_debug = os.environ.get('SNORM_ASAN_DEBUG_SYNC', '0') == '1'
+
+        def stage(number, label, tensor=None):
+            if not debug:
+                return
+            print(
+                '[ASAN DEBUG] {:02d} {}'.format(number, label),
+                flush=True,
+            )
+            if tensor is not None:
+                detached = tensor.detach()
+                if (torch.isnan(detached).any()
+                        or torch.isinf(detached).any()):
+                    raise RuntimeError(
+                        '[ASAN DEBUG] non-finite tensor at {:02d} {}'
+                        .format(number, label)
+                    )
+                print(
+                    '[ASAN DEBUG] tensor={} shape={} dtype={} device={} '
+                    'contiguous={} min={:.6f} max={:.6f} mean={:.6f}'
+                    .format(
+                        label, tuple(detached.shape), detached.dtype,
+                        detached.device, detached.is_contiguous(),
+                        float(detached.min().item()),
+                        float(detached.max().item()),
+                        float(detached.float().mean().item()),
+                    ),
+                    flush=True,
+                )
+                if sync_debug and detached.is_cuda:
+                    torch.cuda.synchronize()
+
+        stage(2, 'enter asan_training_objective')
+        clean = self.norm_back(feats).detach().contiguous()
+        stage(3, 'source image ready', clean)
+        with torch.no_grad():
+            degraded, sampled_mode = self._asan_degrade_source(
+                clean,
+                os.environ.get(
+                    'SNORM_ASAN_DEGRADATION', 'mixed'
+                ).strip().lower(),
+            )
+        degraded = degraded.detach().contiguous()
+        stage(4, 'degradation complete', degraded)
+        self.asan._debug_trace_active = debug
         restored = self.asan(degraded)
+        self.asan._debug_trace_active = False
         alpha_mean = self.asan._last_alpha_mean
         identity = self.asan(clean)
         loss_rec = F.l1_loss(restored, clean)
+        stage(9, 'rec loss complete', loss_rec)
         loss_ssim = self._asan_ssim_loss(restored, clean)
+        stage(10, 'ssim loss complete', loss_ssim)
         loss_edge = self._asan_edge_loss(restored, clean)
+        stage(11, 'edge loss complete', loss_edge)
         loss_identity = F.l1_loss(identity, clean)
+        stage(12, 'identity loss complete', loss_identity)
         weighted_ssim = float(os.environ.get(
             'SNORM_ASAN_LAMBDA_SSIM', '0.2'
         )) * loss_ssim
@@ -784,6 +866,8 @@ class SNorm(nn.Module):
         loss_total = (
             loss_rec + weighted_ssim + weighted_edge + weighted_identity
         )
+        stage(13, 'objective assembled', loss_total)
+        self._asan_debug_objective_seen = True
         # loss_dict contains only the optimization objective. The output
         # contract keeps graph-bearing components for explicit trainer audit.
         losses = {'asan_total': loss_total}
@@ -795,6 +879,7 @@ class SNorm(nn.Module):
             'loss_edge': loss_edge,
             'loss_identity': loss_identity,
             'alpha_mean': alpha_mean,
+            'debug_first': debug,
         }
 
     def forward(self, feats, use_moe=False, use_moe_fusion=False, moe_mode=0, moe_mark=None, targets=None, force_eval_render=False, d1_det_checkpoint=False, cdfkd_joint_checkpoint=False):

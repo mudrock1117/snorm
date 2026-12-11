@@ -264,6 +264,7 @@ a3_controller=None):
         g_masks = g_masks.to(device)
         tr_images = tr_images.to(device)
         s_targets = [t.to(device) for t in targets]
+        _asan_debug_first_iteration = False
         _c1_stats = None
         if os.environ.get('SNORM_EXPERIMENT', 'E0') == 'C1':
             _c1_augment = SourceAdaptiveDiversification(
@@ -303,6 +304,13 @@ a3_controller=None):
                         mode_training=18, step_iter=global_step,
                         is_update=False,
                     )
+                    if not getattr(
+                            model_det, '_asan_native_debug_received', False):
+                        print(
+                            '[ASAN DEBUG] 15 trainer received loss',
+                            flush=True,
+                        )
+                        model_det._asan_native_debug_received = True
                     if (outputs_as is None
                             or not isinstance(outputs_as, dict)
                             or 'asan_a0' not in outputs_as):
@@ -334,6 +342,9 @@ a3_controller=None):
                             'ASAN_A0 forward contract violation: loss_total '
                             'does not require grad'
                         )
+                    _asan_debug_first_iteration = bool(
+                        _as.get('debug_first', False)
+                    )
                     if not getattr(
                             model_det, '_asan_forward_contract_logged', False):
                         if dist_utils.is_main_process():
@@ -345,7 +356,19 @@ a3_controller=None):
                                 'requires_grad=True'
                             )
                         model_det._asan_forward_contract_logged = True
+                    if _asan_debug_first_iteration:
+                        print('[ASAN DEBUG] 16 backward begin', flush=True)
+                        if (os.environ.get(
+                                'SNORM_ASAN_DEBUG_SYNC', '0') == '1'
+                                and total_as.is_cuda):
+                            torch.cuda.synchronize()
                     total_as.backward()
+                    if _asan_debug_first_iteration:
+                        print('[ASAN DEBUG] 17 backward complete', flush=True)
+                        if (os.environ.get(
+                                'SNORM_ASAN_DEBUG_SYNC', '0') == '1'
+                                and total_as.is_cuda):
+                            torch.cuda.synchronize()
                     metric_logger.update(asan_total=total_as)
                     if (dist_utils.is_main_process()
                             and global_step % max(1, print_freq) == 0):
@@ -1315,8 +1338,15 @@ a3_controller=None):
                 if len(optimizers) != 1:
                     raise RuntimeError('A3 requires exactly one optimizer')
                 _a3_snapshots = a3_controller.before_step()
+            if _asan_debug_first_iteration:
+                print('[ASAN DEBUG] 18 optimizer step begin', flush=True)
             for optimizer in optimizers:
                 optimizer.step()
+            if _asan_debug_first_iteration:
+                print('[ASAN DEBUG] 19 optimizer step complete', flush=True)
+                if (os.environ.get('SNORM_ASAN_DEBUG_SYNC', '0') == '1'
+                        and images.is_cuda):
+                    torch.cuda.synchronize()
             if a3_controller is not None:
                 a3_controller.after_step(optimizers[0], _a3_snapshots)
         
@@ -2158,6 +2188,11 @@ def main(det_cfg, args):
     _asan_a0 = _experiment_name == 'ASAN_A0'
     _asan_a0_training = _asan_a0 and not args.test_only
     if _asan_a0 or _input_normalizer == 'asan':
+        _asan_debug_sync = os.environ.get(
+            'SNORM_ASAN_DEBUG_SYNC', '0'
+        ).strip()
+        if _asan_debug_sync not in ('0', '1'):
+            raise ValueError('SNORM_ASAN_DEBUG_SYNC must be 0 or 1')
         if not _asan_a0 or _input_normalizer != 'asan':
             raise RuntimeError(
                 'ASAN requires SNORM_EXPERIMENT=ASAN_A0 and '

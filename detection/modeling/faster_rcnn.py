@@ -161,11 +161,25 @@ class FasterRCNN(nn.Module):
             if mode_training == 18:
                 if os.environ.get('SNORM_EXPERIMENT', 'E0') != 'ASAN_A0':
                     raise RuntimeError('mode_training=18 requires ASAN_A0')
+                _asan_first = not getattr(
+                    self.teacher.proj_norm,
+                    '_asan_debug_objective_seen', False
+                )
+                if _asan_first:
+                    print(
+                        '[ASAN DEBUG] 01 enter FasterRCNN ASAN_A0',
+                        flush=True,
+                    )
                 asan_losses, asan_stats = (
                     self.teacher.proj_norm.asan_training_objective(tc_images)
                 )
                 loss_dict.update(asan_losses)
                 outputs['asan_a0'] = asan_stats
+                if asan_stats.get('debug_first', False):
+                    print(
+                        '[ASAN DEBUG] 14 FasterRCNN return complete',
+                        flush=True,
+                    )
                 # The training return contract below returns outputs_teacher.
                 # Explicitly propagate the ASAN dictionary through that slot.
                 outputs_teacher = outputs
