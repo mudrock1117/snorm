@@ -1486,7 +1486,10 @@ a3_controller=None):
         )
         _is_d1 = _protected_ddp_exp in ('D1', 'D2', 'D3')
 
-        if _protected_ddp_exp == 'CDFKD':
+        if _protected_ddp_exp == 'ASAN_A0':
+            # Strict SDG: target-domain metrics cannot influence A0 training.
+            _should_evaluate = False
+        elif _protected_ddp_exp == 'CDFKD':
             _should_evaluate = (
                 global_step in (100, 200, 300, 500, 1000)
                 or (global_step > 1000 and global_step % 500 == 0)
@@ -2255,6 +2258,8 @@ def main(det_cfg, args):
             print('[ASAN A0] source-only training')
             print('[ASAN A0] trainable: ASAN only')
             print('[ASAN A0] frozen: AHDR / detector / legacy SNorm')
+            print('[ASAN A0] target evaluation during training: DISABLED')
+            print('[ASAN A0] checkpoint selection: fixed source-only epoch checkpoints')
         if args.test_only and (
                 int(os.environ.get('SNORM_STEPS', '6')) != 6
                 or os.environ.get('SNORM_STEP6_SRC', '5') != '5'):
