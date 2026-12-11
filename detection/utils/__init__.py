@@ -44,13 +44,22 @@ class SmoothedValue(object):
 
     @property
     def median(self):
-        d = torch.tensor(list(self.deque))
-        return d.median().item()
+        values = sorted(self.deque)
+        n = len(values)
+        if n == 0:
+            return 0.0
+        mid = n // 2
+        if n % 2 == 1:
+            return float(values[mid])
+        return 0.5 * (
+            float(values[mid - 1]) + float(values[mid])
+        )
 
     @property
     def avg(self):
-        d = torch.tensor(list(self.deque), dtype=torch.float32)
-        return d.mean().item()
+        if not self.deque:
+            return 0.0
+        return float(sum(self.deque)) / len(self.deque)
 
     @property
     def global_avg(self):
