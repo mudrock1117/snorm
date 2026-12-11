@@ -244,7 +244,14 @@ a3_controller=None):
     ###
     target_loader_iter = (iter(target_loader)
                           if target_loader is not None else None)
-    for images, img_metas, targets, sc_images, sc_trans, tr_images, tr_trans, g_masks in metric_logger.log_every(train_loader, print_freq, header):
+    for _train_iteration_index, (
+            images, img_metas, targets, sc_images, sc_trans,
+            tr_images, tr_trans, g_masks
+    ) in enumerate(metric_logger.log_every(
+            train_loader, print_freq, header)):
+        if (os.environ.get('SNORM_EXPERIMENT', 'E0') == 'ASAN_A0'
+                and _train_iteration_index == 1):
+            print('[ASAN DEBUG] 23 second iteration entered', flush=True)
         if global_end:
              break
         global_step += 1
@@ -1350,8 +1357,12 @@ a3_controller=None):
             if a3_controller is not None:
                 a3_controller.after_step(optimizers[0], _a3_snapshots)
         
+            if _asan_debug_first_iteration:
+                print('[ASAN DEBUG] 20 scheduler step begin', flush=True)
             for lr_scheduler in lr_schedulers:
                 lr_scheduler.step()
+            if _asan_debug_first_iteration:
+                print('[ASAN DEBUG] 21 scheduler step complete', flush=True)
         
         elif det_cfg.MODEL.MODE.TRAIN_PROCESS == 'S1':
             ##train detetction module
@@ -1556,6 +1567,9 @@ a3_controller=None):
                 )
                 print('Best sum mAP: {:.4f} at step={} (foggy: {:.4f}, night: {:.4f})'.format(best_mAP, best_step, best_foggy_mAP, best_night_mAP))
 
+        if _asan_debug_first_iteration:
+            print('[ASAN DEBUG] 22 iteration tail reached', flush=True)
+
     if det_cfg.MODEL.MODE.TRAIN_PROCESS == 'S1' and det_cfg.MODEL.MODE.UPDATE_TEACHER_MARK and epoch >= 0:
         if hasattr(model_det, 'module'):
             model_det.module.update_teacher(NET_MOMENTUM=motum_lr)
@@ -1590,6 +1604,9 @@ a3_controller=None):
             model_det.teacher.proj_norm.compute_norm_parameters(device=device)
     elif _a3_active:
         print('[A3/A4/B1/B2] proj_norm frozen: skipped epoch state clipping/reset/compute_norm_parameters')
+
+    if os.environ.get('SNORM_EXPERIMENT', 'E0') == 'ASAN_A0':
+        print('[ASAN DEBUG] train_one_epoch normal return', flush=True)
 
 def _run_source_d1_calibration(
         model_without_ddp, source_loader, device):
@@ -3844,6 +3861,11 @@ def main(det_cfg, args):
         train_one_epoch(model_det, None, optimizers, schedulers, train_loader, target_loader, device, epoch,
                 writer=losses_writer, test_func=test_func, save_func=save_func, det_cfg=det_cfg, args=args,
                 a3_controller=a3_controller)
+        if os.environ.get('SNORM_EXPERIMENT', 'E0') == 'ASAN_A0':
+            print(
+                '[ASAN DEBUG] main received train_one_epoch return',
+                flush=True,
+            )
 
  
         #if epoch> 0 and epoch % 4 ==0:
