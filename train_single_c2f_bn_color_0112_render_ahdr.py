@@ -2019,6 +2019,62 @@ def main(det_cfg, args):
         os.environ.pop(
             '_SNORM_SOURCE_D1_CALIBRATION_AUDIT_ALLOWED', None
         )
+    try:
+        _raw_frcnn_eval = int(os.environ.get(
+            'SNORM_RAW_FRCNN_EVAL', '0'
+        ))
+    except ValueError:
+        raise ValueError('SNORM_RAW_FRCNN_EVAL must be 0 or 1')
+    if _raw_frcnn_eval not in (0, 1):
+        raise ValueError(
+            'SNORM_RAW_FRCNN_EVAL must be 0 or 1, got %s'
+            % _raw_frcnn_eval
+        )
+    if _raw_frcnn_eval:
+        if not args.test_only:
+            raise RuntimeError(
+                'SNORM_RAW_FRCNN_EVAL requires --test-only'
+            )
+        raw_conflicts = []
+        if _inference_ablation_steps != 0:
+            raw_conflicts.append('SNORM_INFERENCE_STEP_ABLATION')
+        if _adaptive_steps_v1:
+            raw_conflicts.append('SNORM_ADAPTIVE_STEPS_V1')
+        if _adaptive_steps_v2:
+            raw_conflicts.append('SNORM_ADAPTIVE_STEPS_V2')
+        if _lambda_stat_ablation is not None:
+            raw_conflicts.append('SNORM_LAMBDA_STAT_ABLATION')
+        if _o1_o5_blend_alpha is not None:
+            raw_conflicts.append('SNORM_O1_O5_BLEND_ABLATION')
+        if _source_d1_calibration_audit:
+            raw_conflicts.append('SNORM_SOURCE_D1_CALIBRATION_AUDIT')
+        if _step6_utility_audit:
+            raw_conflicts.append('SNORM_STEP6_UTILITY_AUDIT')
+        if _step6_oracle_audit:
+            raw_conflicts.append('SNORM_STEP6_ORACLE_AUDIT')
+        if _step6_signal_audit:
+            raw_conflicts.append('SNORM_STEP6_SIGNAL_AUDIT')
+        if os.environ.get('SNORM_INFERENCE_AUDIT', '0') == '1':
+            raw_conflicts.append('SNORM_INFERENCE_AUDIT')
+        if os.environ.get('SNORM_ABLATION', 'full') != 'full':
+            raw_conflicts.append('SNORM_ABLATION')
+        if raw_conflicts:
+            raise RuntimeError(
+                'SNORM_RAW_FRCNN_EVAL conflicts with: %s'
+                % ', '.join(raw_conflicts)
+            )
+        os.environ['_SNORM_RAW_FRCNN_EVAL_ALLOWED'] = '1'
+        print('[RAW FRCNN EVAL] enabled')
+        print(
+            '[RAW FRCNN EVAL] path: images -> ResNet101 backbone '
+            '-> rpn_eval -> box_head_eval'
+        )
+        print(
+            '[RAW FRCNN EVAL] bypassed: dist_prog / SNorm / AHDR / APR '
+            '/ rpn_norm / box_head_norm'
+        )
+    else:
+        os.environ.pop('_SNORM_RAW_FRCNN_EVAL_ALLOWED', None)
     _step6_candidate_audit = bool(
         _step6_utility_audit or _step6_oracle_audit
     )
@@ -2254,6 +2310,21 @@ def main(det_cfg, args):
         '/home/ubuntu/hdx/snorm_E2_repro/debug/city_2_foggy/'
         's0_dbias_color_E2_zdh_parallel/E2/best.pth'
     )
+    _raw_frcnn_checkpoint = (
+        '/home/ubuntu/hdx/snorm/weights/zdh_original/'
+        'zdh_original_elNet_best.pth'
+    )
+    if _raw_frcnn_eval:
+        if os.path.abspath(_load_path or '') != _raw_frcnn_checkpoint:
+            raise RuntimeError(
+                'SNORM_RAW_FRCNN_EVAL requires the audited original '
+                'checkpoint: %s' % _raw_frcnn_checkpoint
+            )
+        if _is_small_anchor_a:
+            raise RuntimeError(
+                'SNORM_RAW_FRCNN_EVAL forbids anchor compatibility '
+                'conversion; use the original detector anchor config'
+            )
     if os.environ.get('SNORM_EXPERIMENT', 'E0') in (
         'D1', 'D2', 'D3', 'D4', 'CDFKD'
     ):
@@ -2502,6 +2573,34 @@ def main(det_cfg, args):
                         % (sorted(_missing), sorted(_unexpected))
                     )
                 print('[C3-V2 CHECKPOINT] only semantic predictor parameters are new')
+        if _raw_frcnn_eval:
+            _raw_state = (
+                checkpoint['model'] if 'model' in checkpoint
+                else checkpoint
+            )
+            _raw_required_prefixes = (
+                'teacher.backbone_0.',
+                'teacher.backbone_1.',
+                'teacher.backbone_2.',
+                'teacher.backbone_3.',
+                'teacher.rpn_eval.',
+                'teacher.box_head_eval.',
+            )
+            _raw_missing_prefixes = [
+                prefix for prefix in _raw_required_prefixes
+                if not any(
+                    key.startswith(prefix) for key in _raw_state.keys()
+                )
+            ]
+            if _raw_missing_prefixes:
+                raise RuntimeError(
+                    'Raw Faster R-CNN checkpoint is missing required '
+                    'parameter groups: %s' % _raw_missing_prefixes
+                )
+            print(
+                '[RAW FRCNN EVAL] checkpoint groups verified: '
+                'backbone_0..3 / rpn_eval / box_head_eval'
+            )
         print('checkpoint load completed')
         if (
                 os.environ.get('SNORM_EXPERIMENT', 'E0') == 'CDFKD'
@@ -2514,6 +2613,10 @@ def main(det_cfg, args):
         if 'current_epoch' in checkpoint and args.use_current_epoch:
             current_epoch = int(checkpoint['current_epoch'])
     else:
+        if _raw_frcnn_eval:
+            raise RuntimeError(
+                'SNORM_RAW_FRCNN_EVAL requires a pretrained checkpoint'
+            )
         print('WARNING: no pretrained checkpoint; using random initialization')
     
     work_dir = det_cfg.WORK_DIR

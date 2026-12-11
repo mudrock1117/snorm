@@ -1348,6 +1348,57 @@ class ModuleSet(nn.Module):
         elif mode== 1: #detection training/evaluation
             features_prev = self.prev_norm(images)
 
+            if os.environ.get('SNORM_RAW_FRCNN_EVAL', '0') == '1':
+                if self.training:
+                    raise RuntimeError(
+                        'SNORM_RAW_FRCNN_EVAL is test/eval-only'
+                    )
+                if os.environ.get(
+                        '_SNORM_RAW_FRCNN_EVAL_ALLOWED', '0') != '1':
+                    raise RuntimeError(
+                        'SNORM_RAW_FRCNN_EVAL requires the explicit '
+                        '--test-only authorization path'
+                    )
+                required_modules = (
+                    'backbone_0', 'backbone_1', 'backbone_2', 'backbone_3',
+                    'rpn_eval', 'box_head_eval',
+                )
+                missing_modules = [
+                    name for name in required_modules
+                    if not hasattr(self, name)
+                ]
+                if missing_modules:
+                    raise RuntimeError(
+                        'Raw Faster R-CNN modules are unavailable: %s'
+                        % missing_modules
+                    )
+
+                features_raw = self.back_norm_wo_snorm(features_prev)
+                proposals_raw, rpn_losses_raw, _, _ = self.rpn_eval(
+                    images, features_raw, img_metas, targets
+                )
+                dets_raw, box_losses_raw, _, _, _, _, _, obj_dets, _ = (
+                    self.box_head_eval(
+                        features_raw,
+                        proposals_raw,
+                        img_metas,
+                        targets,
+                        results_parameters=results_parameters,
+                        test_exm=test_exm,
+                    )
+                )
+                outputs['dets_wo'] = dets_raw
+                outputs['dets_w'] = dets_raw
+                outputs['features_wo'] = features_raw
+                outputs['features_w'] = features_raw
+                outputs['rpn_losses_wo'] = rpn_losses_raw
+                outputs['box_losses_wo'] = box_losses_raw
+                outputs['rpn_losses_w'] = rpn_losses_raw
+                outputs['box_losses_w'] = box_losses_raw
+                outputs['features_prev'] = features_prev
+                outputs['feat_dict'] = None
+                return outputs
+
             #without norm
             '''
             features_wo = self.back_norm_wo_snorm(features_prev)
