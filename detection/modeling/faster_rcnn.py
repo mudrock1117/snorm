@@ -166,6 +166,9 @@ class FasterRCNN(nn.Module):
                 )
                 loss_dict.update(asan_losses)
                 outputs['asan_a0'] = asan_stats
+                # The training return contract below returns outputs_teacher.
+                # Explicitly propagate the ASAN dictionary through that slot.
+                outputs_teacher = outputs
 
             ########only detection########
             elif mode_training == 0:

@@ -303,21 +303,65 @@ a3_controller=None):
                         mode_training=18, step_iter=global_step,
                         is_update=False,
                     )
-                    total_as = sum(loss_dict_as.values())
+                    if (outputs_as is None
+                            or not isinstance(outputs_as, dict)
+                            or 'asan_a0' not in outputs_as):
+                        raise RuntimeError(
+                            'ASAN_A0 forward contract violation: expected '
+                            'source-only ASAN loss dictionary but received %r'
+                            % (outputs_as,)
+                        )
+                    if set(loss_dict_as.keys()) != {'asan_total'}:
+                        raise RuntimeError(
+                            'ASAN_A0 forward contract violation: optimization '
+                            'loss keys must be {asan_total}, got %s'
+                            % sorted(loss_dict_as.keys())
+                        )
+                    _as = outputs_as['asan_a0']
+                    _required_as = {
+                        'loss_total', 'loss_rec', 'loss_ssim', 'loss_edge',
+                        'loss_identity', 'alpha_mean',
+                    }
+                    _missing_as = sorted(_required_as - set(_as.keys()))
+                    if _missing_as:
+                        raise RuntimeError(
+                            'ASAN_A0 forward contract violation: missing %s'
+                            % _missing_as
+                        )
+                    total_as = loss_dict_as['asan_total']
+                    if not total_as.requires_grad:
+                        raise RuntimeError(
+                            'ASAN_A0 forward contract violation: loss_total '
+                            'does not require grad'
+                        )
+                    if not getattr(
+                            model_det, '_asan_forward_contract_logged', False):
+                        if dist_utils.is_main_process():
+                            print(
+                                '[ASAN A0 FORWARD] loss dictionary received'
+                            )
+                            print(
+                                '[ASAN A0 FORWARD] loss_total '
+                                'requires_grad=True'
+                            )
+                        model_det._asan_forward_contract_logged = True
                     total_as.backward()
-                    metric_logger.update(det_loss_s=total_as)
+                    metric_logger.update(asan_total=total_as)
                     if (dist_utils.is_main_process()
                             and global_step % max(1, print_freq) == 0):
-                        _as = outputs_as['asan_a0']
                         print(
                             '[ASAN A0 TRAIN] step={} degradation={} '
-                            'rec={:.6f} ssim={:.6f} edge={:.6f} id={:.6f}'
+                            'asan_total={:.6f} asan_rec={:.6f} '
+                            'asan_ssim={:.6f} asan_edge={:.6f} '
+                            'asan_identity={:.6f} alpha_mean={:.6f}'
                             .format(
                                 global_step, _as['degradation'],
-                                float(_as['loss_rec'].item()),
-                                float(_as['loss_ssim'].item()),
-                                float(_as['loss_edge'].item()),
-                                float(_as['loss_identity'].item()),
+                                float(_as['loss_total'].detach().item()),
+                                float(_as['loss_rec'].detach().item()),
+                                float(_as['loss_ssim'].detach().item()),
+                                float(_as['loss_edge'].detach().item()),
+                                float(_as['loss_identity'].detach().item()),
+                                float(_as['alpha_mean'].detach().item()),
                             )
                         )
                     del total_as, loss_dict_as, outputs_as

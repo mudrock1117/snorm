@@ -171,10 +171,13 @@ class AdaptiveSourceAppearanceNormalizer(nn.Module):
             nn.Conv2d(12, 12, 3, padding=1, groups=12, bias=True),
             nn.Conv2d(12, 3, 1, bias=True),
         )
-        nn.init.zeros_(self.global_branch[-1].weight)
+        # Tiny final projections preserve the near-identity start while
+        # avoiding deterministic zero gradients in the upstream branches and
+        # identity gate on the first optimization step.
+        nn.init.normal_(self.global_branch[-1].weight, mean=0.0, std=1e-4)
         nn.init.zeros_(self.global_branch[-1].bias)
         nn.init.constant_(self.global_branch[-1].bias[9], -4.0)
-        nn.init.zeros_(self.local_branch[-1].weight)
+        nn.init.normal_(self.local_branch[-1].weight, mean=0.0, std=1e-4)
         nn.init.zeros_(self.local_branch[-1].bias)
 
     def forward(self, image):
@@ -185,6 +188,7 @@ class AdaptiveSourceAppearanceNormalizer(nn.Module):
         gain = 1.0 + 0.15 * torch.tanh(params[:, 3:6])
         bias = 0.05 * torch.tanh(params[:, 6:9])
         alpha = torch.sigmoid(params[:, 9:10])
+        self._last_alpha_mean = alpha.mean()
         tone = torch.clamp(image + exposure, 0.0, 1.0)
         tone = torch.pow(tone.clamp(min=1e-6), gamma)
         mean = tone.mean(dim=(2, 3), keepdim=True)
@@ -762,29 +766,35 @@ class SNorm(nn.Module):
             os.environ.get('SNORM_ASAN_DEGRADATION', 'mixed').strip().lower(),
         )
         restored = self.asan(degraded)
+        alpha_mean = self.asan._last_alpha_mean
         identity = self.asan(clean)
         loss_rec = F.l1_loss(restored, clean)
         loss_ssim = self._asan_ssim_loss(restored, clean)
         loss_edge = self._asan_edge_loss(restored, clean)
         loss_identity = F.l1_loss(identity, clean)
-        losses = {
-            'asan_rec': loss_rec,
-            'asan_ssim': float(os.environ.get(
-                'SNORM_ASAN_LAMBDA_SSIM', '0.2'
-            )) * loss_ssim,
-            'asan_edge': float(os.environ.get(
-                'SNORM_ASAN_LAMBDA_EDGE', '0.1'
-            )) * loss_edge,
-            'asan_identity': float(os.environ.get(
-                'SNORM_ASAN_LAMBDA_ID', '0.5'
-            )) * loss_identity,
-        }
+        weighted_ssim = float(os.environ.get(
+            'SNORM_ASAN_LAMBDA_SSIM', '0.2'
+        )) * loss_ssim
+        weighted_edge = float(os.environ.get(
+            'SNORM_ASAN_LAMBDA_EDGE', '0.1'
+        )) * loss_edge
+        weighted_identity = float(os.environ.get(
+            'SNORM_ASAN_LAMBDA_ID', '0.5'
+        )) * loss_identity
+        loss_total = (
+            loss_rec + weighted_ssim + weighted_edge + weighted_identity
+        )
+        # loss_dict contains only the optimization objective. The output
+        # contract keeps graph-bearing components for explicit trainer audit.
+        losses = {'asan_total': loss_total}
         return losses, {
             'degradation': sampled_mode,
-            'loss_rec': loss_rec.detach(),
-            'loss_ssim': loss_ssim.detach(),
-            'loss_edge': loss_edge.detach(),
-            'loss_identity': loss_identity.detach(),
+            'loss_total': loss_total,
+            'loss_rec': loss_rec,
+            'loss_ssim': loss_ssim,
+            'loss_edge': loss_edge,
+            'loss_identity': loss_identity,
+            'alpha_mean': alpha_mean,
         }
 
     def forward(self, feats, use_moe=False, use_moe_fusion=False, moe_mode=0, moe_mark=None, targets=None, force_eval_render=False, d1_det_checkpoint=False, cdfkd_joint_checkpoint=False):
