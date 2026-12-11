@@ -1620,7 +1620,28 @@ def _run_source_d1_calibration(
         )
     model_without_ddp.eval()
     values = []
-    print('[Source D1 Calibration Audit] starting source-only pass')
+    _asan_calibration = (
+        os.environ.get('SNORM_EXPERIMENT', 'E0') == 'ASAN_A0'
+        and os.environ.get(
+            'SNORM_INPUT_NORMALIZER', 'legacy'
+        ).strip().lower() == 'asan'
+    )
+    if _asan_calibration:
+        print('[ASAN APR CALIBRATION] source-only')
+        print(
+            '[ASAN APR CALIBRATION] dataset=bdd_daytime_clear_train'
+        )
+        print(
+            '[ASAN APR CALIBRATION] ASAN checkpoint=%s'
+            % os.environ.get('SNORM_ASAN_CHECKPOINT', '')
+        )
+        print('[ASAN APR CALIBRATION] target loaders=DISABLED')
+        print(
+            '[ASAN APR CALIBRATION] '
+            'D1 definition=normalized_L1(Step1, save_im0)'
+        )
+    else:
+        print('[Source D1 Calibration Audit] starting source-only pass')
     with torch.no_grad():
         for batch in source_loader:
             images, _, _, _, _, _, _, _ = batch
@@ -1644,7 +1665,11 @@ def _run_source_d1_calibration(
         './debug/source_d1_calibration'
     )
     os.makedirs(output_dir, exist_ok=True)
-    csv_path = os.path.join(output_dir, 'source_d1_calibration.csv')
+    _calibration_filename = (
+        'asan_source_d1_calibration.csv'
+        if _asan_calibration else 'source_d1_calibration.csv'
+    )
+    csv_path = os.path.join(output_dir, _calibration_filename)
     with open(csv_path, 'w', newline='') as stream:
         writer = csv.writer(stream)
         writer.writerow(['sample_index', 'd1'])
@@ -1751,6 +1776,16 @@ def main(det_cfg, args):
     else:
         os.environ.pop('_SNORM_ADAPTIVE_STEPS_V1_ALLOWED', None)
     if _adaptive_steps_v2:
+        _adaptive_input_normalizer = os.environ.get(
+            'SNORM_INPUT_NORMALIZER', 'legacy'
+        ).strip().lower()
+        if (_adaptive_input_normalizer == 'asan'
+                and 'SNORM_ADAPTIVE_STEPS_THRESHOLD' not in os.environ):
+            raise RuntimeError(
+                'ASAN + APR V2 requires explicit '
+                'SNORM_ADAPTIVE_STEPS_THRESHOLD; legacy/default threshold '
+                'fallback is forbidden'
+            )
         if not args.test_only:
             raise RuntimeError(
                 'SNORM_ADAPTIVE_STEPS_V2 is allowed only with --test-only'
@@ -1779,6 +1814,11 @@ def main(det_cfg, args):
                 'SNORM_ADAPTIVE_STEPS_THRESHOLD', '0.10'
             ))
         )
+        if _adaptive_input_normalizer == 'asan':
+            print(
+                '[ASAN APR] threshold explicitly supplied: %.10g'
+                % float(os.environ['SNORM_ADAPTIVE_STEPS_THRESHOLD'])
+            )
     else:
         os.environ.pop('_SNORM_ADAPTIVE_STEPS_V2_ALLOWED', None)
     if _inference_ablation_steps != 0:
@@ -2221,9 +2261,11 @@ def main(det_cfg, args):
         _asan_conflicts = []
         if _adaptive_steps_v1:
             _asan_conflicts.append('SNORM_ADAPTIVE_STEPS_V1')
-        if _adaptive_steps_v2:
+        # APR V2 and source-D1 calibration are permitted only as distinct
+        # test-only modes. ASAN training continues to reject both.
+        if _adaptive_steps_v2 and _asan_a0_training:
             _asan_conflicts.append('SNORM_ADAPTIVE_STEPS_V2')
-        if _source_d1_calibration_audit:
+        if _source_d1_calibration_audit and _asan_a0_training:
             _asan_conflicts.append('SNORM_SOURCE_D1_CALIBRATION_AUDIT')
         if _inference_ablation_steps != 0:
             _asan_conflicts.append('SNORM_INFERENCE_STEP_ABLATION')
@@ -2260,11 +2302,15 @@ def main(det_cfg, args):
             print('[ASAN A0] frozen: AHDR / detector / legacy SNorm')
             print('[ASAN A0] target evaluation during training: DISABLED')
             print('[ASAN A0] checkpoint selection: fixed source-only epoch checkpoints')
-        if args.test_only and (
+        _asan_test_override = bool(
+            _source_d1_calibration_audit or _adaptive_steps_v2
+        )
+        if (args.test_only and not _asan_test_override and (
                 int(os.environ.get('SNORM_STEPS', '6')) != 6
-                or os.environ.get('SNORM_STEP6_SRC', '5') != '5'):
+                or os.environ.get('SNORM_STEP6_SRC', '5') != '5')):
             raise RuntimeError(
-                'ASAN_A0 evaluation requires fixed original Step6'
+                'ASAN_A0 evaluation requires fixed original Step6 unless '
+                'running source D1 calibration or APR V2'
             )
 
     _step6_candidate_audit = bool(
