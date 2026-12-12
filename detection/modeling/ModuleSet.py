@@ -1417,6 +1417,76 @@ class ModuleSet(nn.Module):
                 
             features_norm, feat_dict = self.dist_prog(features_prev.detach(), targets, stride=8, domain=domain, \
             use_dbiase=use_dbiase, moe_mode=moe_mode, moe_mark=moe_mark)
+            if os.environ.get('SNORM_ASAN_SOURCE_STEP_AUDIT', '0') == '1':
+                if (self.training or os.environ.get(
+                        '_SNORM_ASAN_SOURCE_STEP_AUDIT_ALLOWED', '0') != '1'):
+                    raise RuntimeError(
+                        'ASAN source step audit is source-only test/eval'
+                    )
+                step_outputs = feat_dict.pop(
+                    'asan_source_step_outputs', None
+                )
+                step_d1 = feat_dict.pop('asan_source_step_d1', None)
+                if (step_outputs is None or step_d1 is None
+                        or sorted(step_outputs.keys()) != list(range(1, 7))):
+                    raise RuntimeError(
+                        'ASAN source step audit candidates are incomplete'
+                    )
+                step_detections = {}
+                dets_w = None
+                rpn_losses_w = None
+                box_losses_w = None
+                features_w = None
+                with torch.no_grad():
+                    for candidate_step in range(1, 7):
+                        candidate = step_outputs.pop(candidate_step)
+                        candidate_feature = self.back_norm_w_snorm(candidate)
+                        candidate_proposals, candidate_rpn_losses, _, _ = (
+                            self.rpn_norm(
+                                images, candidate_feature, img_metas, targets
+                            )
+                        )
+                        candidate_dets, candidate_box_losses, _, _, _, _, _, _, _ = (
+                            self.box_head_norm(
+                                candidate_feature, candidate_proposals,
+                                img_metas, targets
+                            )
+                        )
+                        step_detections[candidate_step] = [
+                            {
+                                key: (
+                                    value.detach().cpu()
+                                    if isinstance(value, torch.Tensor)
+                                    else value
+                                )
+                                for key, value in detection.items()
+                            }
+                            for detection in candidate_dets
+                        ]
+                        if candidate_step == 6:
+                            dets_w = candidate_dets
+                            rpn_losses_w = candidate_rpn_losses
+                            box_losses_w = candidate_box_losses
+                            features_w = candidate_feature
+                        else:
+                            del candidate_feature, candidate_proposals
+                            del candidate_dets
+                self._asan_source_step_audit_batch = {
+                    'detections': step_detections,
+                    'd1': list(step_d1),
+                }
+                outputs['dets_wo'] = None
+                outputs['dets_w'] = dets_w
+                outputs['features_wo'] = None
+                outputs['features_w'] = features_w
+                outputs['features_norm'] = features_norm
+                outputs['rpn_losses_wo'] = None
+                outputs['box_losses_wo'] = None
+                outputs['rpn_losses_w'] = rpn_losses_w
+                outputs['box_losses_w'] = box_losses_w
+                outputs['features_prev'] = features_prev
+                outputs['feat_dict'] = feat_dict
+                return outputs
             if (os.environ.get('SNORM_EXPERIMENT', 'E0') == 'CDFKD'
                     and self.cdfkd_config is not None):
                 if self.cdfkd_adapter is not None:

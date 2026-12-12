@@ -1,5 +1,7 @@
+import csv
 import os
 import pickle
+import random
 import time
 
 import numpy as np
@@ -262,6 +264,289 @@ def _accumulate_predictions_from_multiple_gpus(predictions_per_gpu):
     for p in all_predictions:
         predictions.update(p)
     return predictions
+
+
+
+def _asan_source_step_utility(detection, target, iou_threshold=0.5,
+                              score_threshold=0.05):
+    pred_boxes = detection['boxes'].detach().cpu().numpy()
+    pred_scores = detection['scores'].detach().cpu().numpy()
+    pred_labels = detection['labels'].detach().cpu().numpy()
+    gt_boxes = target['boxes']
+    gt_labels = target['labels']
+    if isinstance(gt_boxes, torch.Tensor):
+        gt_boxes = gt_boxes.detach().cpu().numpy()
+    else:
+        gt_boxes = np.asarray(gt_boxes)
+    if isinstance(gt_labels, torch.Tensor):
+        gt_labels = gt_labels.detach().cpu().numpy()
+    else:
+        gt_labels = np.asarray(gt_labels)
+
+    valid = np.where(pred_scores >= score_threshold)[0]
+    valid = valid[np.argsort(-pred_scores[valid])]
+    matched_gt = set()
+    matched_ious = []
+    matched_scores = []
+    for pred_index in valid:
+        best_gt = None
+        best_iou = 0.0
+        for gt_index in range(len(gt_boxes)):
+            if gt_index in matched_gt:
+                continue
+            if int(pred_labels[pred_index]) != int(gt_labels[gt_index]):
+                continue
+            iou = _compute_iou(
+                pred_boxes[pred_index], gt_boxes[gt_index]
+            )
+            if iou > best_iou:
+                best_iou = iou
+                best_gt = gt_index
+        if best_gt is not None and best_iou >= iou_threshold:
+            matched_gt.add(best_gt)
+            matched_ious.append(float(best_iou))
+            matched_scores.append(float(pred_scores[pred_index]))
+
+    recall = (
+        float(len(matched_gt)) / float(len(gt_boxes))
+        if len(gt_boxes) else 1.0
+    )
+    mean_iou = (
+        float(sum(matched_ious)) / float(len(matched_ious))
+        if matched_ious else 0.0
+    )
+    mean_score = (
+        float(sum(matched_scores)) / float(len(matched_scores))
+        if matched_scores else 0.0
+    )
+    return (recall + mean_iou + mean_score) / 3.0
+
+
+def _asan_source_step_prediction(detection, img_meta, dataset):
+    boxes = detection['boxes'].detach().cpu().clone()
+    boxes /= img_meta['scale_factor']
+    labels = detection['labels'].detach().cpu().tolist()
+    if hasattr(dataset, 'label2cat'):
+        labels = [dataset.label2cat[label] for label in labels]
+    return {
+        'boxes': boxes.tolist(),
+        'scores': detection['scores'].detach().cpu().tolist(),
+        'labels': labels,
+    }
+
+
+@torch.no_grad()
+def run_asan_source_step_audit(model, data_loader, device, output_dir,
+                               max_samples=0):
+    dataset = data_loader.dataset
+    if dataset.dataset_name != 'bdd_daytime_clear_train':
+        raise RuntimeError(
+            'ASAN source step audit requires bdd_daytime_clear_train, got %s'
+            % dataset.dataset_name
+        )
+    if get_world_size() != 1:
+        raise RuntimeError(
+            'ASAN source step audit requires single-process evaluation'
+        )
+    model.eval()
+    model_inner = model.module if hasattr(model, 'module') else model
+    teacher = model_inner.teacher
+    teacher.proj_norm.eval()
+    for parameter in teacher.proj_norm.parameters():
+        parameter.requires_grad_(False)
+    detector_modules = (
+        teacher.backbone_0, teacher.backbone_1,
+        teacher.backbone_2, teacher.backbone_3,
+        teacher.rpn_norm, teacher.box_head_norm,
+    )
+    for module in detector_modules:
+        module.eval()
+        for parameter in module.parameters():
+            parameter.requires_grad_(False)
+
+    seed = int(os.environ.get(
+        'SNORM_ASAN_SOURCE_STEP_AUDIT_SEED', '1337'
+    ))
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
+
+    predictions = {step: {} for step in range(1, 7)}
+    rows = []
+    comparison_steps = tuple(range(1, 6))
+    comparisons = {
+        step: {'win': 0, 'tie': 0, 'loss': 0,
+               'win_d1': [], 'tie_d1': [], 'loss_d1': []}
+        for step in comparison_steps
+    }
+    best_counts = {step: 0 for step in range(1, 7)}
+    best_d1 = {step: [] for step in range(1, 7)}
+    processed = 0
+    header = 'ASAN source Step1-6 audit:'
+    for images, img_metas, targets, _, _, _, _, _ in data_loader:
+        if max_samples > 0 and processed >= max_samples:
+            break
+        if len(img_metas) != 1 or len(targets) != 1:
+            raise RuntimeError(
+                'ASAN source step audit requires evaluation batch size 1'
+            )
+        images = images.to(device)
+        model(images, img_metas, targets, moe_mode=7)
+        batch = getattr(
+            teacher, '_asan_source_step_audit_batch', None
+        )
+        if batch is None:
+            raise RuntimeError(
+                'ASAN source step audit batch was not produced'
+            )
+        detections = batch['detections']
+        d1_values = batch['d1']
+        if len(d1_values) != 1:
+            raise RuntimeError('ASAN source step audit D1 batch mismatch')
+
+        img_meta = img_metas[0]
+        image_id = img_meta['img_info']['id']
+        utilities = {}
+        for step in range(1, 7):
+            if step not in detections or len(detections[step]) != 1:
+                raise RuntimeError(
+                    'ASAN source step %d detection batch mismatch' % step
+                )
+            detection = detections[step][0]
+            utilities[step] = _asan_source_step_utility(
+                detection, targets[0]
+            )
+            predictions[step][image_id] = _asan_source_step_prediction(
+                detection, img_meta, dataset
+            )
+
+        d1 = float(d1_values[0])
+        best_step = max(
+            range(1, 7), key=lambda step: (utilities[step], -step)
+        )
+        best_counts[best_step] += 1
+        best_d1[best_step].append(d1)
+        row = {
+            'sample_id': image_id,
+            'd1': d1,
+            'best_step': best_step,
+        }
+        for step in range(1, 7):
+            row['step%d_utility' % step] = utilities[step]
+        rows.append(row)
+
+        for candidate_step in comparison_steps:
+            difference = utilities[6] - utilities[candidate_step]
+            if abs(difference) <= 1e-12:
+                outcome = 'tie'
+            elif difference > 0.0:
+                outcome = 'win'
+            else:
+                outcome = 'loss'
+            comparisons[candidate_step][outcome] += 1
+            comparisons[candidate_step][outcome + '_d1'].append(d1)
+        processed += 1
+        if processed % 100 == 0:
+            print('%s %d samples' % (header, processed))
+
+    if processed == 0:
+        raise RuntimeError('ASAN source step audit produced no samples')
+    if any(len(predictions[step]) != processed for step in range(1, 7)):
+        raise RuntimeError(
+            'ASAN source step audit prediction count mismatch'
+        )
+
+    os.makedirs(output_dir, exist_ok=True)
+    csv_path = os.path.join(
+        output_dir, 'asan_source_step_audit.csv'
+    )
+    fieldnames = (
+        ['sample_id', 'd1', 'best_step']
+        + ['step%d_utility' % step for step in range(1, 7)]
+    )
+    with open(csv_path, 'w', newline='') as stream:
+        writer = csv.DictWriter(stream, fieldnames=fieldnames)
+        writer.writeheader()
+        writer.writerows(rows)
+
+    metrics = {}
+    for step in range(1, 7):
+        step_dir = os.path.join(output_dir, 'step%d' % step)
+        os.makedirs(step_dir, exist_ok=True)
+        metrics[step] = voc_evaluation(
+            dataset, predictions[step], step_dir,
+            iteration=step, use_07_metric=False,
+        )
+
+    summary_path = os.path.join(
+        output_dir, 'asan_source_step_summary.txt'
+    )
+    summary_lines = [
+        'dataset=bdd_daytime_clear_train',
+        'source_only=True',
+        'degradation=%s' % os.environ.get(
+            'SNORM_ASAN_DEGRADATION', 'mixed'
+        ),
+        'seed=%d' % seed,
+        'samples=%d' % processed,
+        'max_samples=%d' % max_samples,
+        'utility=(class-aware matched recall + mean matched IoU + '
+        'mean matched confidence) / 3',
+    ]
+    for step in range(1, 7):
+        summary_lines.append(
+            'Step%d mAP=%.8f mREC=%.8f best_ratio=%.8f '
+            'best_mean_d1=%.8f'
+            % (
+                step, metrics[step]['mAP'], metrics[step]['mREC'],
+                float(best_counts[step]) / float(processed),
+                (
+                    float(sum(best_d1[step])) / len(best_d1[step])
+                    if best_d1[step] else 0.0
+                ),
+            )
+        )
+    for candidate_step in comparison_steps:
+        item = comparisons[candidate_step]
+        summary_lines.append(
+            'Step6_vs_Step%d win=%d tie=%d loss=%d '
+            'win_mean_d1=%.8f tie_mean_d1=%.8f loss_mean_d1=%.8f'
+            % (
+                candidate_step, item['win'], item['tie'], item['loss'],
+                (
+                    float(sum(item['win_d1'])) / len(item['win_d1'])
+                    if item['win_d1'] else 0.0
+                ),
+                (
+                    float(sum(item['tie_d1'])) / len(item['tie_d1'])
+                    if item['tie_d1'] else 0.0
+                ),
+                (
+                    float(sum(item['loss_d1'])) / len(item['loss_d1'])
+                    if item['loss_d1'] else 0.0
+                ),
+            )
+        )
+    overall_best = max(
+        range(1, 7), key=lambda step: metrics[step]['mAP']
+    )
+    complement_best = max(
+        comparison_steps, key=lambda step: comparisons[step]['loss']
+    )
+    summary_lines.append('overall_best_step=%d' % overall_best)
+    summary_lines.append(
+        'step6_best_complement_candidate=%d' % complement_best
+    )
+    with open(summary_path, 'w') as stream:
+        stream.write('\n'.join(summary_lines) + '\n')
+    print(
+        '[ASAN SOURCE STEP AUDIT] samples=%d csv=%s summary=%s'
+        % (processed, csv_path, summary_path)
+    )
+    return metrics
+
 
 
 def evaluation(model, data_loaders, device, types=('coco',), output_dir='./evaluations/', iteration=None, viz=False):

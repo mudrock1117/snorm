@@ -31,7 +31,7 @@ from detection import utils
 from detection.config import cfg as det_cfg
 from detection.data.build import build_data_loaders
 from detection.data.source_diversification import SourceAdaptiveDiversification
-from detection.engine.eval import evaluation
+from detection.engine.eval import evaluation, run_asan_source_step_audit
 from detection.modeling.build import build_detectors
 from detection.utils import dist_utils
 from diagnostics.small_anchor import load_small_anchor_checkpoint
@@ -2180,6 +2180,133 @@ def main(det_cfg, args):
             '_SNORM_SOURCE_D1_CALIBRATION_AUDIT_ALLOWED', None
         )
     try:
+        _asan_source_step_audit = int(os.environ.get(
+            'SNORM_ASAN_SOURCE_STEP_AUDIT', '0'
+        ))
+    except ValueError:
+        raise ValueError(
+            'SNORM_ASAN_SOURCE_STEP_AUDIT must be 0 or 1'
+        )
+    if _asan_source_step_audit not in (0, 1):
+        raise ValueError(
+            'SNORM_ASAN_SOURCE_STEP_AUDIT must be 0 or 1, got %s'
+            % _asan_source_step_audit
+        )
+    if _asan_source_step_audit:
+        if not args.test_only:
+            raise RuntimeError(
+                'SNORM_ASAN_SOURCE_STEP_AUDIT requires --test-only'
+            )
+        if (os.environ.get('SNORM_EXPERIMENT', 'E0') != 'ASAN_A0'
+                or os.environ.get(
+                    'SNORM_INPUT_NORMALIZER', 'legacy'
+                ).strip().lower() != 'asan'):
+            raise RuntimeError(
+                'ASAN source step audit requires '
+                'SNORM_EXPERIMENT=ASAN_A0 and '
+                'SNORM_INPUT_NORMALIZER=asan'
+            )
+        _source_step_conflicts = []
+        if _adaptive_steps_v1:
+            _source_step_conflicts.append('SNORM_ADAPTIVE_STEPS_V1')
+        if _adaptive_steps_v2:
+            _source_step_conflicts.append('SNORM_ADAPTIVE_STEPS_V2')
+        if _source_d1_calibration_audit:
+            _source_step_conflicts.append(
+                'SNORM_SOURCE_D1_CALIBRATION_AUDIT'
+            )
+        if _step6_utility_audit:
+            _source_step_conflicts.append('SNORM_STEP6_UTILITY_AUDIT')
+        if _step6_oracle_audit:
+            _source_step_conflicts.append('SNORM_STEP6_ORACLE_AUDIT')
+        if _step6_signal_audit:
+            _source_step_conflicts.append('SNORM_STEP6_SIGNAL_AUDIT')
+        if _inference_ablation_steps != 0:
+            _source_step_conflicts.append(
+                'SNORM_INFERENCE_STEP_ABLATION'
+            )
+        if os.environ.get('SNORM_RAW_FRCNN_EVAL', '0') == '1':
+            _source_step_conflicts.append('SNORM_RAW_FRCNN_EVAL')
+        if os.environ.get('SNORM_INFERENCE_AUDIT', '0') == '1':
+            _source_step_conflicts.append('SNORM_INFERENCE_AUDIT')
+        if _lambda_stat_ablation is not None:
+            _source_step_conflicts.append('SNORM_LAMBDA_STAT_ABLATION')
+        if _o1_o5_blend_alpha is not None:
+            _source_step_conflicts.append(
+                'SNORM_O1_O5_BLEND_ABLATION'
+            )
+        if _source_step_conflicts:
+            raise RuntimeError(
+                'SNORM_ASAN_SOURCE_STEP_AUDIT conflicts with: %s'
+                % ', '.join(_source_step_conflicts)
+            )
+        if os.environ.get('SNORM_ABLATION', 'full') != 'full':
+            raise RuntimeError(
+                'ASAN source step audit requires SNORM_ABLATION=full'
+            )
+        if int(os.environ.get('SNORM_STEPS', '6')) != 6:
+            raise RuntimeError(
+                'ASAN source step audit requires SNORM_STEPS=6'
+            )
+        if abs(float(os.environ.get(
+                'SNORM_RES_W', '0.6')) - 0.6) > 1e-12:
+            raise RuntimeError(
+                'ASAN source step audit requires SNORM_RES_W=0.6'
+            )
+        if os.environ.get('SNORM_STEP6_SRC', '5') != '5':
+            raise RuntimeError(
+                'ASAN source step audit requires SNORM_STEP6_SRC=5'
+            )
+        if os.environ.get('SNORM_KERNEL_MODE', 'default') != 'default':
+            raise RuntimeError(
+                'ASAN source step audit requires default kernels'
+            )
+        if abs(float(os.environ.get(
+                'SNORM_EMA', '0.85')) - 0.85) > 1e-12:
+            raise RuntimeError(
+                'ASAN source step audit requires SNORM_EMA=0.85'
+            )
+        if os.environ.get(
+                'SNORM_ASAN_DEGRADATION', 'mixed'
+        ).strip().lower() != 'mixed':
+            raise RuntimeError(
+                'ASAN source step audit requires '
+                'SNORM_ASAN_DEGRADATION=mixed'
+            )
+        if dist_utils.get_world_size() != 1:
+            raise RuntimeError(
+                'ASAN source step audit requires single-process evaluation'
+            )
+        _source_step_max_samples = int(os.environ.get(
+            'SNORM_ASAN_SOURCE_STEP_AUDIT_MAX_SAMPLES', '0'
+        ))
+        if _source_step_max_samples < 0:
+            raise ValueError(
+                'SNORM_ASAN_SOURCE_STEP_AUDIT_MAX_SAMPLES must be >= 0'
+            )
+        os.environ['_SNORM_ASAN_SOURCE_STEP_AUDIT_ALLOWED'] = '1'
+        print('[ASAN SOURCE STEP AUDIT] source-only')
+        print(
+            '[ASAN SOURCE STEP AUDIT] dataset=bdd_daytime_clear_train'
+        )
+        print('[ASAN SOURCE STEP AUDIT] degradation=mixed')
+        print(
+            '[ASAN SOURCE STEP AUDIT] ASAN checkpoint=%s'
+            % os.environ.get('SNORM_ASAN_CHECKPOINT', '')
+        )
+        print('[ASAN SOURCE STEP AUDIT] target loaders=DISABLED')
+        print('[ASAN SOURCE STEP AUDIT] candidates=1,2,3,4,5,6')
+        print(
+            '[ASAN SOURCE STEP AUDIT] detector=frozen '
+            'rpn_norm + box_head_norm'
+        )
+    else:
+        _source_step_max_samples = 0
+        os.environ.pop(
+            '_SNORM_ASAN_SOURCE_STEP_AUDIT_ALLOWED', None
+        )
+
+    try:
         _raw_frcnn_eval = int(os.environ.get(
             'SNORM_RAW_FRCNN_EVAL', '0'
         ))
@@ -2208,6 +2335,8 @@ def main(det_cfg, args):
             raw_conflicts.append('SNORM_O1_O5_BLEND_ABLATION')
         if _source_d1_calibration_audit:
             raw_conflicts.append('SNORM_SOURCE_D1_CALIBRATION_AUDIT')
+        if _asan_source_step_audit:
+            raw_conflicts.append('SNORM_ASAN_SOURCE_STEP_AUDIT')
         if _step6_utility_audit:
             raw_conflicts.append('SNORM_STEP6_UTILITY_AUDIT')
         if _step6_oracle_audit:
@@ -2267,6 +2396,8 @@ def main(det_cfg, args):
             _asan_conflicts.append('SNORM_ADAPTIVE_STEPS_V2')
         if _source_d1_calibration_audit and _asan_a0_training:
             _asan_conflicts.append('SNORM_SOURCE_D1_CALIBRATION_AUDIT')
+        if _asan_source_step_audit and _asan_a0_training:
+            _asan_conflicts.append('SNORM_ASAN_SOURCE_STEP_AUDIT')
         if _inference_ablation_steps != 0:
             _asan_conflicts.append('SNORM_INFERENCE_STEP_ABLATION')
         if _step6_utility_audit:
@@ -2303,14 +2434,16 @@ def main(det_cfg, args):
             print('[ASAN A0] target evaluation during training: DISABLED')
             print('[ASAN A0] checkpoint selection: fixed source-only epoch checkpoints')
         _asan_test_override = bool(
-            _source_d1_calibration_audit or _adaptive_steps_v2
+            _source_d1_calibration_audit
+            or _adaptive_steps_v2
+            or _asan_source_step_audit
         )
         if (args.test_only and not _asan_test_override and (
                 int(os.environ.get('SNORM_STEPS', '6')) != 6
                 or os.environ.get('SNORM_STEP6_SRC', '5') != '5')):
             raise RuntimeError(
                 'ASAN_A0 evaluation requires fixed original Step6 unless '
-                'running source D1 calibration or APR V2'
+                'running source D1 calibration, APR V2, or source step audit'
             )
 
     _step6_candidate_audit = bool(
@@ -2359,6 +2492,7 @@ def main(det_cfg, args):
     
     # 加载测试数据；source calibration 使用 source images + eval transforms。
     source_calibration_loader = None
+    source_step_audit_loader = None
     test_loaders = None
     if _source_d1_calibration_audit:
         source_loaders = build_data_loaders(
@@ -2373,6 +2507,24 @@ def main(det_cfg, args):
                 'Source D1 calibration requires exactly one source loader'
             )
         source_calibration_loader = source_loaders[0]
+    elif _asan_source_step_audit:
+        source_loaders = build_data_loaders(
+            ['bdd_daytime_clear_train'],
+            transforms=det_cfg.INPUT.TRANSFORMS_TEST,
+            is_train=False,
+            distributed=False,
+            num_workers=0,
+        )
+        if len(source_loaders) != 1:
+            raise RuntimeError(
+                'ASAN source step audit requires exactly one source loader'
+            )
+        source_step_audit_loader = source_loaders[0]
+        if source_step_audit_loader.dataset.dataset_name != (
+                'bdd_daytime_clear_train'):
+            raise RuntimeError(
+                'ASAN source step audit target loader construction detected'
+            )
     elif _asan_a0_training:
         # Strict SDG: never construct Fog/Night loaders during A0 training.
         test_loaders = []
@@ -3028,6 +3180,17 @@ def main(det_cfg, args):
                 model_without_ddp,
                 source_calibration_loader,
                 device,
+            )
+        elif _asan_source_step_audit:
+            run_asan_source_step_audit(
+                model_det,
+                source_step_audit_loader,
+                device,
+                os.environ.get(
+                    'SNORM_ASAN_SOURCE_STEP_AUDIT_DIR',
+                    './debug/asan_source_step_audit',
+                ),
+                max_samples=_source_step_max_samples,
             )
         else:
             evaluation(

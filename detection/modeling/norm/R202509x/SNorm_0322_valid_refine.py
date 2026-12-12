@@ -1300,8 +1300,37 @@ class SNorm(nn.Module):
 
         else:
             _ablation = os.environ.get('SNORM_ABLATION', 'full')
-
-            feats_0 = self._apply_input_normalizer(feats, legacy_ema=0.0)
+            _asan_source_step_audit = (
+                os.environ.get('SNORM_ASAN_SOURCE_STEP_AUDIT', '0') == '1'
+            )
+            if _asan_source_step_audit:
+                if (self.training
+                        or self._input_normalizer != 'asan'
+                        or os.environ.get(
+                            '_SNORM_ASAN_SOURCE_STEP_AUDIT_ALLOWED', '0'
+                        ) != '1'):
+                    raise RuntimeError(
+                        'ASAN source step audit requires the explicit '
+                        'source-only --test-only authorization path'
+                    )
+                _degradation_mode = os.environ.get(
+                    'SNORM_ASAN_DEGRADATION', 'mixed'
+                ).strip().lower()
+                with torch.no_grad():
+                    _source_clean = self.norm_back(feats)
+                    _source_degraded, _ = self._asan_degrade_source(
+                        _source_clean, _degradation_mode
+                    )
+                    _normalizer_input = self.norm_forward(
+                        _source_degraded.detach()
+                    )
+                feats_0 = self._apply_input_normalizer(
+                    _normalizer_input, legacy_ema=0.0
+                )
+            else:
+                feats_0 = self._apply_input_normalizer(
+                    feats, legacy_ema=0.0
+                )
             save_im0 = feats_0.clone()
 
             _kernel_mode = os.environ.get('SNORM_KERNEL_MODE', 'default')
@@ -1708,6 +1737,18 @@ class SNorm(nn.Module):
                 _step6_utility_step1 = (
                     output.detach() if _step6_reference_capture else None
                 )
+                _asan_source_step_outputs = (
+                    {1: output.detach()}
+                    if _asan_source_step_audit else None
+                )
+                _asan_source_step_d1 = None
+                if _asan_source_step_audit:
+                    with torch.no_grad():
+                        _asan_source_step_d1 = (
+                            self._normalized_l1_per_sample(
+                                output.detach(), save_im0.detach()
+                            ).detach().cpu().tolist()
+                        )
                 _step6_utility_step5 = None
                 _step6_utility_step6 = None
                 _adaptive_step1_output = None
@@ -1767,6 +1808,8 @@ class SNorm(nn.Module):
                     _previous = output if (_diag is not None or _inference_audit) else None
                     _raw_render = self._legacy_render_tensor(feats_mem[1], output, feats_mem[3])
                     output = _raw_render * _res_w + save_im0 * (1 - _res_w)
+                    if _asan_source_step_audit:
+                        _asan_source_step_outputs[2] = output.detach()
                     if _inference_audit:
                         self._record_inference_audit(
                             _audit_sample_ids, 2, save_im0, _raw_render,
@@ -1784,6 +1827,8 @@ class SNorm(nn.Module):
                     _previous = output if (_diag is not None or _inference_audit) else None
                     _raw_render = self._legacy_render_tensor(feats_mem[2], output, feats_mem[3])
                     output = _raw_render * _res_w + save_im0 * (1 - _res_w)
+                    if _asan_source_step_audit:
+                        _asan_source_step_outputs[3] = output.detach()
                     if _inference_audit:
                         self._record_inference_audit(
                             _audit_sample_ids, 3, save_im0, _raw_render,
@@ -1801,6 +1846,8 @@ class SNorm(nn.Module):
                     _previous = output if (_diag is not None or _inference_audit) else None
                     _raw_render = self._legacy_render_tensor(feats_mem[3], output, feats_mem[3])
                     output = _raw_render * _res_w + save_im0 * (1 - _res_w)
+                    if _asan_source_step_audit:
+                        _asan_source_step_outputs[4] = output.detach()
                     if _inference_audit:
                         self._record_inference_audit(
                             _audit_sample_ids, 4, save_im0, _raw_render,
@@ -1818,6 +1865,8 @@ class SNorm(nn.Module):
                     _previous = output if (_diag is not None or _inference_audit) else None
                     _raw_render = self._legacy_render_tensor(feats_mem[4], output, feats_mem[3])
                     output = _raw_render * _res_w + save_im0 * (1 - _res_w)
+                    if _asan_source_step_audit:
+                        _asan_source_step_outputs[5] = output.detach()
                     if _adaptive_steps_v2:
                         _adaptive_v2_step5_output = output
                     if _step6_reference_capture:
@@ -1872,6 +1921,8 @@ class SNorm(nn.Module):
                     output = _raw_render * _res_w + save_im0 * (1 - _res_w)
                     _output_before_structure = output if _inference_audit else None
                     output = self._apply_structure_guidance(save_im0, output)
+                    if _asan_source_step_audit:
+                        _asan_source_step_outputs[6] = output.detach()
                     if _adaptive_steps_v2:
                         _adaptive_v2_step6_output = output
                     if _step6_reference_capture:
@@ -1981,6 +2032,17 @@ class SNorm(nn.Module):
 
             output = self.norm_forward(output)
             output_dict = {'feature_dict': feats_mem, 'weight_dict': [None]}
+            if _asan_source_step_audit:
+                if sorted(_asan_source_step_outputs.keys()) != list(range(1, 7)):
+                    raise RuntimeError(
+                        'ASAN source step audit did not produce pure Steps 1-6'
+                    )
+                output_dict['asan_source_step_outputs'] = {
+                    step: self.norm_forward(candidate).detach()
+                    for step, candidate
+                    in _asan_source_step_outputs.items()
+                }
+                output_dict['asan_source_step_d1'] = _asan_source_step_d1
             if _step6_signal_audit:
                 output_dict['step6_signal_stats'] = _step6_signal_stats
             if _step6_candidate_audit:
