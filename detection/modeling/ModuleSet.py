@@ -1348,6 +1348,60 @@ class ModuleSet(nn.Module):
         elif mode== 1: #detection training/evaluation
             features_prev = self.prev_norm(images)
 
+            if os.environ.get(
+                    'SNORM_DETECTOR_ONLY_ABLATION', '0') == '1':
+                if self.training:
+                    raise RuntimeError(
+                        'SNORM_DETECTOR_ONLY_ABLATION is test/eval-only'
+                    )
+                if os.environ.get(
+                        '_SNORM_DETECTOR_ONLY_ABLATION_ALLOWED', '0'
+                ) != '1':
+                    raise RuntimeError(
+                        'SNORM_DETECTOR_ONLY_ABLATION requires the explicit '
+                        '--test-only authorization path'
+                    )
+                required_modules = (
+                    'backbone_0', 'backbone_1', 'backbone_2', 'backbone_3',
+                    'rpn_norm', 'box_head_norm',
+                )
+                missing_modules = [
+                    name for name in required_modules
+                    if not hasattr(self, name)
+                ]
+                if missing_modules:
+                    raise RuntimeError(
+                        'Detector-only modules are unavailable: %s'
+                        % missing_modules
+                    )
+                features_detector = self.back_norm_wo_snorm(features_prev)
+                proposals_detector, rpn_losses_detector, _, _ = (
+                    self.rpn_norm(
+                        images, features_detector, img_metas, targets
+                    )
+                )
+                dets_detector, box_losses_detector, _, _, _, _, _, obj_dets, _ = (
+                    self.box_head_norm(
+                        features_detector,
+                        proposals_detector,
+                        img_metas,
+                        targets,
+                        results_parameters=results_parameters,
+                        test_exm=test_exm,
+                    )
+                )
+                outputs['dets_wo'] = None
+                outputs['dets_w'] = dets_detector
+                outputs['features_wo'] = None
+                outputs['features_w'] = features_detector
+                outputs['rpn_losses_wo'] = None
+                outputs['box_losses_wo'] = None
+                outputs['rpn_losses_w'] = rpn_losses_detector
+                outputs['box_losses_w'] = box_losses_detector
+                outputs['features_prev'] = features_prev
+                outputs['feat_dict'] = None
+                return outputs
+
             if os.environ.get('SNORM_RAW_FRCNN_EVAL', '0') == '1':
                 if self.training:
                     raise RuntimeError(

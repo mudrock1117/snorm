@@ -2374,6 +2374,142 @@ def main(det_cfg, args):
             'SNORM_INPUT_NORMALIZER must be legacy or asan, got %s'
             % _input_normalizer
         )
+    try:
+        _detector_only_ablation = int(os.environ.get(
+            'SNORM_DETECTOR_ONLY_ABLATION', '0'
+        ))
+    except ValueError:
+        raise ValueError(
+            'SNORM_DETECTOR_ONLY_ABLATION must be 0 or 1'
+        )
+    if _detector_only_ablation not in (0, 1):
+        raise ValueError(
+            'SNORM_DETECTOR_ONLY_ABLATION must be 0 or 1, got %s'
+            % _detector_only_ablation
+        )
+    if _detector_only_ablation:
+        if not args.test_only:
+            raise RuntimeError(
+                'SNORM_DETECTOR_ONLY_ABLATION requires --test-only'
+            )
+        if _experiment_name != 'E1':
+            raise RuntimeError(
+                'Detector-only ablation requires SNORM_EXPERIMENT=E1'
+            )
+        _detector_only_conflicts = []
+        if _input_normalizer == 'asan':
+            _detector_only_conflicts.append('SNORM_INPUT_NORMALIZER=asan')
+        if _adaptive_steps_v1:
+            _detector_only_conflicts.append('SNORM_ADAPTIVE_STEPS_V1')
+        if _adaptive_steps_v2:
+            _detector_only_conflicts.append('SNORM_ADAPTIVE_STEPS_V2')
+        if _source_d1_calibration_audit:
+            _detector_only_conflicts.append(
+                'SNORM_SOURCE_D1_CALIBRATION_AUDIT'
+            )
+        if _asan_source_step_audit:
+            _detector_only_conflicts.append(
+                'SNORM_ASAN_SOURCE_STEP_AUDIT'
+            )
+        if _step6_utility_audit:
+            _detector_only_conflicts.append('SNORM_STEP6_UTILITY_AUDIT')
+        if _step6_oracle_audit:
+            _detector_only_conflicts.append('SNORM_STEP6_ORACLE_AUDIT')
+        if _step6_signal_audit:
+            _detector_only_conflicts.append('SNORM_STEP6_SIGNAL_AUDIT')
+        if _inference_ablation_steps != 0:
+            _detector_only_conflicts.append(
+                'SNORM_INFERENCE_STEP_ABLATION'
+            )
+        if _raw_frcnn_eval:
+            _detector_only_conflicts.append('SNORM_RAW_FRCNN_EVAL')
+        if os.environ.get('SNORM_INFERENCE_AUDIT', '0') == '1':
+            _detector_only_conflicts.append('SNORM_INFERENCE_AUDIT')
+        if _lambda_stat_ablation is not None:
+            _detector_only_conflicts.append(
+                'SNORM_LAMBDA_STAT_ABLATION'
+            )
+        if _o1_o5_blend_alpha is not None:
+            _detector_only_conflicts.append(
+                'SNORM_O1_O5_BLEND_ABLATION'
+            )
+        if os.environ.get('SNORM_ABLATION', 'full') != 'full':
+            _detector_only_conflicts.append('SNORM_ABLATION')
+        if _detector_only_conflicts:
+            raise RuntimeError(
+                'SNORM_DETECTOR_ONLY_ABLATION conflicts with: %s'
+                % ', '.join(_detector_only_conflicts)
+            )
+        if list(det_cfg.DATASETS.TESTS) != [
+                'bdd_daytime_fog_test', 'bdd_night_sun_test']:
+            raise RuntimeError(
+                'Detector-only ablation requires Fog/Night evaluation'
+            )
+
+        def _detector_only_transform_value(item, name, default=None):
+            if hasattr(item, 'get'):
+                return item.get(name, default)
+            return getattr(item, name, default)
+
+        _test_transforms = list(det_cfg.INPUT.TRANSFORMS_TEST)
+        _resize_transforms = [
+            item for item in _test_transforms
+            if _detector_only_transform_value(item, 'name') == 'resize'
+        ]
+        _normalize_transforms = [
+            item for item in _test_transforms
+            if _detector_only_transform_value(item, 'name') == 'normalize'
+        ]
+        if (len(_resize_transforms) != 1
+                or int(_detector_only_transform_value(
+                    _resize_transforms[0], 'min_size', -1
+                )) != 800):
+            raise RuntimeError(
+                'Detector-only ablation requires test resize min_size=800'
+            )
+        if len(_normalize_transforms) != 1:
+            raise RuntimeError(
+                'Detector-only ablation requires DataLoader normalize'
+            )
+        _normalizer_cfg = _normalize_transforms[0]
+        _normalizer_mean = list(_detector_only_transform_value(
+            _normalizer_cfg, 'mean', []
+        ))
+        _normalizer_std = list(_detector_only_transform_value(
+            _normalizer_cfg, 'std', []
+        ))
+        _normalizer_to_01 = bool(_detector_only_transform_value(
+            _normalizer_cfg, 'to_01', False
+        ))
+        if (_normalizer_mean != [0.5, 0.5, 0.5]
+                or _normalizer_std != [0.5, 0.5, 0.5]
+                or not _normalizer_to_01):
+            raise RuntimeError(
+                'Detector-only ablation requires the audited DataLoader '
+                'normalize mean/std=0.5 and to_01=True'
+            )
+        os.environ['_SNORM_DETECTOR_ONLY_ABLATION_ALLOWED'] = '1'
+        print('[DETECTOR ONLY ABLATION] enabled')
+        print('[DETECTOR ONLY ABLATION] resolution=800')
+        print(
+            '[DETECTOR ONLY ABLATION] checkpoint='
+            './debug/city_2_foggy/E2_R1_head_refine_lr5e6/E1/best.pth'
+        )
+        print('[DETECTOR ONLY ABLATION] dataloader_normalize=ENABLED')
+        print('[DETECTOR ONLY ABLATION] input_normalizer=BYPASSED')
+        print('[DETECTOR ONLY ABLATION] SNorm=BYPASSED')
+        print('[DETECTOR ONLY ABLATION] ASAN=BYPASSED')
+        print('[DETECTOR ONLY ABLATION] AHDR=BYPASSED')
+        print('[DETECTOR ONLY ABLATION] APR=BYPASSED')
+        print(
+            '[DETECTOR ONLY ABLATION] detector='
+            'ResNet101 + rpn_norm + box_head_norm'
+        )
+    else:
+        os.environ.pop(
+            '_SNORM_DETECTOR_ONLY_ABLATION_ALLOWED', None
+        )
+
     _asan_a0 = _experiment_name == 'ASAN_A0'
     _asan_a0_training = _asan_a0 and not args.test_only
     if _asan_a0 or _input_normalizer == 'asan':
@@ -2710,6 +2846,21 @@ def main(det_cfg, args):
         '/home/ubuntu/hdx/snorm/weights/zdh_original/'
         'zdh_original_elNet_best.pth'
     )
+    _detector_only_checkpoint = os.path.abspath(
+        './debug/city_2_foggy/'
+        'E2_R1_head_refine_lr5e6/E1/best.pth'
+    )
+    if _detector_only_ablation:
+        if os.path.abspath(_load_path or '') != _detector_only_checkpoint:
+            raise RuntimeError(
+                'Detector-only ablation requires the R1 checkpoint: %s'
+                % _detector_only_checkpoint
+            )
+        if _is_small_anchor_a:
+            raise RuntimeError(
+                'Detector-only ablation requires STANDARD_EXACT_LOAD; '
+                'anchor compatibility conversion is forbidden'
+            )
     if _raw_frcnn_eval:
         if os.path.abspath(_load_path or '') != _raw_frcnn_checkpoint:
             raise RuntimeError(
@@ -2882,7 +3033,44 @@ def main(det_cfg, args):
                 'SNORM_EXPERIMENT', 'E0'
             )
 
-            if _experiment == 'ASAN_A0':
+            if _detector_only_ablation:
+                _missing = set(_incompatible.missing_keys)
+                _unexpected = set(_incompatible.unexpected_keys)
+                if _missing or _unexpected:
+                    raise RuntimeError(
+                        'Detector-only R1 STANDARD_EXACT_LOAD mismatch: '
+                        'missing=%s unexpected=%s'
+                        % (sorted(_missing), sorted(_unexpected))
+                    )
+                _detector_required_prefixes = (
+                    'teacher.backbone_0.',
+                    'teacher.backbone_1.',
+                    'teacher.backbone_2.',
+                    'teacher.backbone_3.',
+                    'teacher.rpn_norm.',
+                    'teacher.box_head_norm.',
+                )
+                _detector_missing_prefixes = [
+                    prefix for prefix in _detector_required_prefixes
+                    if not any(
+                        key.startswith(prefix) for key in _state.keys()
+                    )
+                ]
+                if _detector_missing_prefixes:
+                    raise RuntimeError(
+                        'Detector-only R1 checkpoint is missing: %s'
+                        % _detector_missing_prefixes
+                    )
+                print(
+                    '[DETECTOR ONLY ABLATION] '
+                    'checkpoint initialization mode=STANDARD_EXACT_LOAD'
+                )
+                print(
+                    '[DETECTOR ONLY ABLATION] checkpoint groups verified: '
+                    'backbone_0..3 / rpn_norm / box_head_norm'
+                )
+
+            elif _experiment == 'ASAN_A0':
                 _asan_missing = set(
                     'teacher.proj_norm.asan.' + name
                     for name in
@@ -3081,6 +3269,10 @@ def main(det_cfg, args):
         if _raw_frcnn_eval:
             raise RuntimeError(
                 'SNORM_RAW_FRCNN_EVAL requires a pretrained checkpoint'
+            )
+        if _detector_only_ablation:
+            raise RuntimeError(
+                'SNORM_DETECTOR_ONLY_ABLATION requires the R1 checkpoint'
             )
         if _asan_a0:
             raise RuntimeError(
