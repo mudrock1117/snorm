@@ -454,6 +454,48 @@ class ModuleSet(nn.Module):
         #x = self.backbone_2n(x)
         return x
 
+    def _forward_trained_norm_detector(
+            self, images, detector_input, img_metas, targets,
+            results_parameters=None, test_exm=0):
+        required_modules = (
+            'backbone_0', 'backbone_1', 'backbone_2', 'backbone_3',
+            'rpn_norm', 'box_head_norm',
+        )
+        missing_modules = [
+            name for name in required_modules if not hasattr(self, name)
+        ]
+        if missing_modules:
+            raise RuntimeError(
+                'Trained norm detector modules are unavailable: %s'
+                % missing_modules
+            )
+        features_detector = self.back_norm_wo_snorm(detector_input)
+        proposals_detector, rpn_losses_detector, _, _ = self.rpn_norm(
+            images, features_detector, img_metas, targets
+        )
+        dets_detector, box_losses_detector, _, _, _, _, _, _, _ = (
+            self.box_head_norm(
+                features_detector,
+                proposals_detector,
+                img_metas,
+                targets,
+                results_parameters=results_parameters,
+                test_exm=test_exm,
+            )
+        )
+        return {
+            'dets_wo': None,
+            'dets_w': dets_detector,
+            'features_wo': None,
+            'features_w': features_detector,
+            'rpn_losses_wo': None,
+            'box_losses_wo': None,
+            'rpn_losses_w': rpn_losses_detector,
+            'box_losses_w': box_losses_detector,
+            'features_prev': detector_input,
+            'feat_dict': None,
+        }
+
     @staticmethod
     def _step6_utility_image_id(img_meta):
         img_info = img_meta.get('img_info', {})
@@ -1361,46 +1403,41 @@ class ModuleSet(nn.Module):
                         'SNORM_DETECTOR_ONLY_ABLATION requires the explicit '
                         '--test-only authorization path'
                     )
-                required_modules = (
-                    'backbone_0', 'backbone_1', 'backbone_2', 'backbone_3',
-                    'rpn_norm', 'box_head_norm',
+                return self._forward_trained_norm_detector(
+                    images, features_prev, img_metas, targets,
+                    results_parameters=results_parameters,
+                    test_exm=test_exm,
                 )
-                missing_modules = [
-                    name for name in required_modules
-                    if not hasattr(self, name)
-                ]
-                if missing_modules:
+
+            if os.environ.get(
+                    'SNORM_ASAN_ONLY_ABLATION', '0') == '1':
+                if self.training:
                     raise RuntimeError(
-                        'Detector-only modules are unavailable: %s'
-                        % missing_modules
+                        'SNORM_ASAN_ONLY_ABLATION is test/eval-only'
                     )
-                features_detector = self.back_norm_wo_snorm(features_prev)
-                proposals_detector, rpn_losses_detector, _, _ = (
-                    self.rpn_norm(
-                        images, features_detector, img_metas, targets
+                if os.environ.get(
+                        '_SNORM_ASAN_ONLY_ABLATION_ALLOWED', '0'
+                ) != '1':
+                    raise RuntimeError(
+                        'SNORM_ASAN_ONLY_ABLATION requires the explicit '
+                        '--test-only authorization path'
                     )
+                if (self.proj_norm._input_normalizer != 'asan'
+                        or self.proj_norm.asan is None):
+                    raise RuntimeError(
+                        'ASAN-only ablation requires the initialized '
+                        'formal ASAN input normalizer'
+                    )
+                # This is exactly the formal pre-multi-scale feats_0:
+                # [-1,1] -> norm_back -> ASAN -> norm_forward -> [-1,1].
+                asan_output = self.proj_norm._apply_input_normalizer(
+                    features_prev, legacy_ema=0.0
                 )
-                dets_detector, box_losses_detector, _, _, _, _, _, obj_dets, _ = (
-                    self.box_head_norm(
-                        features_detector,
-                        proposals_detector,
-                        img_metas,
-                        targets,
-                        results_parameters=results_parameters,
-                        test_exm=test_exm,
-                    )
+                return self._forward_trained_norm_detector(
+                    images, asan_output, img_metas, targets,
+                    results_parameters=results_parameters,
+                    test_exm=test_exm,
                 )
-                outputs['dets_wo'] = None
-                outputs['dets_w'] = dets_detector
-                outputs['features_wo'] = None
-                outputs['features_w'] = features_detector
-                outputs['rpn_losses_wo'] = None
-                outputs['box_losses_wo'] = None
-                outputs['rpn_losses_w'] = rpn_losses_detector
-                outputs['box_losses_w'] = box_losses_detector
-                outputs['features_prev'] = features_prev
-                outputs['feat_dict'] = None
-                return outputs
 
             if os.environ.get('SNORM_RAW_FRCNN_EVAL', '0') == '1':
                 if self.training:
