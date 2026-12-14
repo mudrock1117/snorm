@@ -549,6 +549,241 @@ def run_asan_source_step_audit(model, data_loader, device, output_dir,
 
 
 
+
+@torch.no_grad()
+def run_asan_alpha_oracle_audit(model, data_loader, device, output_dir):
+    dataset = data_loader.dataset
+    if dataset.dataset_name != 'bdd_daytime_clear_train':
+        raise RuntimeError(
+            'ASAN alpha oracle audit requires bdd_daytime_clear_train, got %s'
+            % dataset.dataset_name
+        )
+    if get_world_size() != 1:
+        raise RuntimeError(
+            'ASAN alpha oracle audit requires single-process evaluation'
+        )
+    model.eval()
+    model_inner = model.module if hasattr(model, 'module') else model
+    teacher = model_inner.teacher
+    teacher.proj_norm.eval()
+    frozen_modules = (
+        teacher.proj_norm,
+        teacher.backbone_0, teacher.backbone_1,
+        teacher.backbone_2, teacher.backbone_3,
+        teacher.rpn_norm, teacher.box_head_norm,
+    )
+    for module in frozen_modules:
+        module.eval()
+        for parameter in module.parameters():
+            parameter.requires_grad_(False)
+
+    seed = int(os.environ.get(
+        'SNORM_ASAN_ALPHA_ORACLE_AUDIT_SEED', '1337'
+    ))
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
+
+    alpha_grid = (
+        ('000', 0.00), ('025', 0.25), ('050', 0.50),
+        ('075', 0.75), ('100', 1.00),
+    )
+    utility_sums = {tag: 0.0 for tag, _ in alpha_grid}
+    best_counts = {tag: 0 for tag, _ in alpha_grid}
+    best_d1 = {tag: [] for tag, _ in alpha_grid}
+    rows = []
+    oracle_utility_sum = 0.0
+    less_than_one_d1 = []
+    alpha_one_best_d1 = []
+    alpha100_vs_alpha000 = {'win': 0, 'tie': 0, 'loss': 0}
+    endpoint_max = {'alpha0': 0.0, 'alpha1': 0.0}
+
+    for images, img_metas, targets, _, _, _, _, _ in data_loader:
+        if len(img_metas) != 1 or len(targets) != 1:
+            raise RuntimeError(
+                'ASAN alpha oracle audit requires evaluation batch size 1'
+            )
+        images = images.to(device)
+        model(images, img_metas, targets, moe_mode=7)
+        batch = getattr(
+            teacher, '_asan_alpha_oracle_audit_batch', None
+        )
+        if batch is None:
+            raise RuntimeError(
+                'ASAN alpha oracle audit batch was not produced'
+            )
+        detections = batch['detections']
+        d1_values = batch['d1']
+        endpoint_errors = batch['endpoint_errors']
+        if len(d1_values) != 1:
+            raise RuntimeError('ASAN alpha oracle D1 batch mismatch')
+        endpoint_max['alpha0'] = max(
+            endpoint_max['alpha0'], float(endpoint_errors['alpha0'])
+        )
+        endpoint_max['alpha1'] = max(
+            endpoint_max['alpha1'], float(endpoint_errors['alpha1'])
+        )
+
+        utilities = {}
+        for alpha_tag, _ in alpha_grid:
+            if alpha_tag not in detections or len(
+                    detections[alpha_tag]) != 1:
+                raise RuntimeError(
+                    'ASAN alpha %s detection batch mismatch' % alpha_tag
+                )
+            utilities[alpha_tag] = _asan_source_step_utility(
+                detections[alpha_tag][0], targets[0]
+            )
+            utility_sums[alpha_tag] += utilities[alpha_tag]
+
+        d1 = float(d1_values[0])
+        # Conservative tie-break: prefer the larger alpha, including Step6.
+        best_tag, best_alpha = max(
+            alpha_grid,
+            key=lambda item: (utilities[item[0]], item[1]),
+        )
+        best_utility = utilities[best_tag]
+        best_counts[best_tag] += 1
+        best_d1[best_tag].append(d1)
+        oracle_utility_sum += best_utility
+        if best_alpha < 1.0:
+            less_than_one_d1.append(d1)
+        else:
+            alpha_one_best_d1.append(d1)
+
+        difference = utilities['100'] - utilities['000']
+        if abs(difference) <= 1e-12:
+            outcome = 'tie'
+        elif difference > 0.0:
+            outcome = 'win'
+        else:
+            outcome = 'loss'
+        alpha100_vs_alpha000[outcome] += 1
+
+        image_id = img_metas[0]['img_info']['id']
+        row = {
+            'sample_id': image_id,
+            'd1': d1,
+            'best_alpha': best_alpha,
+            'best_utility': best_utility,
+            'delta_best_vs_alpha100': (
+                best_utility - utilities['100']
+            ),
+        }
+        for alpha_tag, _ in alpha_grid:
+            row['utility_alpha_%s' % alpha_tag] = utilities[alpha_tag]
+        rows.append(row)
+
+    sample_count = len(rows)
+    if sample_count == 0:
+        raise RuntimeError('ASAN alpha oracle audit produced no samples')
+    os.makedirs(output_dir, exist_ok=True)
+    csv_path = os.path.join(
+        output_dir, 'asan_alpha_oracle_audit.csv'
+    )
+    fieldnames = (
+        ['sample_id', 'd1']
+        + ['utility_alpha_%s' % tag for tag, _ in alpha_grid]
+        + ['best_alpha', 'best_utility', 'delta_best_vs_alpha100']
+    )
+    with open(csv_path, 'w', newline='') as stream:
+        writer = csv.DictWriter(stream, fieldnames=fieldnames)
+        writer.writeheader()
+        writer.writerows(rows)
+
+    mean_utilities = {
+        tag: utility_sums[tag] / float(sample_count)
+        for tag, _ in alpha_grid
+    }
+    oracle_mean = oracle_utility_sum / float(sample_count)
+    alpha100_mean = mean_utilities['100']
+    oracle_gain = oracle_mean - alpha100_mean
+    gain_percentage = (
+        100.0 * oracle_gain / abs(alpha100_mean)
+        if alpha100_mean != 0.0 else 0.0
+    )
+    overall_best_tag, overall_best_alpha = max(
+        alpha_grid,
+        key=lambda item: (mean_utilities[item[0]], item[1]),
+    )
+
+    def _mean(values):
+        return (
+            float(sum(values)) / float(len(values)) if values else 0.0
+        )
+
+    summary_lines = [
+        'dataset=bdd_daytime_clear_train',
+        'source_only=True',
+        'degradation=%s' % os.environ.get(
+            'SNORM_ASAN_DEGRADATION', 'mixed'
+        ),
+        'seed=%d' % seed,
+        'N=%d' % sample_count,
+        'utility=(class-consistent matched recall + mean matched IoU + '
+        'mean matched confidence) / 3',
+        'endpoint_alpha0_max_abs=%.12g' % endpoint_max['alpha0'],
+        'endpoint_alpha1_max_abs=%.12g' % endpoint_max['alpha1'],
+    ]
+    for alpha_tag, alpha in alpha_grid:
+        summary_lines.append(
+            'alpha=%.2f mean_utility=%.10f best_count=%d '
+            'best_ratio=%.10f mean_d1=%.10f'
+            % (
+                alpha,
+                mean_utilities[alpha_tag],
+                best_counts[alpha_tag],
+                float(best_counts[alpha_tag]) / float(sample_count),
+                _mean(best_d1[alpha_tag]),
+            )
+        )
+    summary_lines.extend([
+        'overall_best_fixed_alpha=%.2f' % overall_best_alpha,
+        'alpha1_mean_utility=%.10f' % alpha100_mean,
+        'oracle_alpha_mean_utility=%.10f' % oracle_mean,
+        'oracle_gain_over_alpha1=%.10f' % oracle_gain,
+        'oracle_gain_percentage=%.10f' % gain_percentage,
+        'oracle_gain_exceeds_step2_step6_0.0017=%s'
+        % str(oracle_gain > 0.0017),
+        'alpha1_vs_alpha0 win=%d tie=%d loss=%d'
+        % (
+            alpha100_vs_alpha000['win'],
+            alpha100_vs_alpha000['tie'],
+            alpha100_vs_alpha000['loss'],
+        ),
+        'alpha_less_than_1_count=%d ratio=%.10f mean_d1=%.10f'
+        % (
+            len(less_than_one_d1),
+            float(len(less_than_one_d1)) / float(sample_count),
+            _mean(less_than_one_d1),
+        ),
+        'alpha1_best_count=%d ratio=%.10f mean_d1=%.10f'
+        % (
+            len(alpha_one_best_d1),
+            float(len(alpha_one_best_d1)) / float(sample_count),
+            _mean(alpha_one_best_d1),
+        ),
+    ])
+    summary_path = os.path.join(
+        output_dir, 'asan_alpha_oracle_summary.txt'
+    )
+    with open(summary_path, 'w') as stream:
+        stream.write('\n'.join(summary_lines) + '\n')
+    print(
+        '[ASAN ALPHA ORACLE AUDIT] samples=%d csv=%s summary=%s'
+        % (sample_count, csv_path, summary_path)
+    )
+    return {
+        'mean_utilities': mean_utilities,
+        'oracle_mean': oracle_mean,
+        'oracle_gain': oracle_gain,
+        'overall_best_fixed_alpha': overall_best_alpha,
+    }
+
+
+
 def evaluation(model, data_loaders, device, types=('coco',), output_dir='./evaluations/', iteration=None, viz=False):
     if not isinstance(data_loaders, (list, tuple)):
         data_loaders = (data_loaders,)

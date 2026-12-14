@@ -31,7 +31,10 @@ from detection import utils
 from detection.config import cfg as det_cfg
 from detection.data.build import build_data_loaders
 from detection.data.source_diversification import SourceAdaptiveDiversification
-from detection.engine.eval import evaluation, run_asan_source_step_audit
+from detection.engine.eval import (
+    evaluation, run_asan_alpha_oracle_audit,
+    run_asan_source_step_audit,
+)
 from detection.modeling.build import build_detectors
 from detection.utils import dist_utils
 from diagnostics.small_anchor import load_small_anchor_checkpoint
@@ -2669,6 +2672,133 @@ def main(det_cfg, args):
     else:
         os.environ.pop('_SNORM_ASAN_ONLY_ABLATION_ALLOWED', None)
 
+    try:
+        _asan_alpha_oracle_audit = int(os.environ.get(
+            'SNORM_ASAN_ALPHA_ORACLE_AUDIT', '0'
+        ))
+    except ValueError:
+        raise ValueError(
+            'SNORM_ASAN_ALPHA_ORACLE_AUDIT must be 0 or 1'
+        )
+    if _asan_alpha_oracle_audit not in (0, 1):
+        raise ValueError(
+            'SNORM_ASAN_ALPHA_ORACLE_AUDIT must be 0 or 1, got %s'
+            % _asan_alpha_oracle_audit
+        )
+    if _asan_alpha_oracle_audit:
+        if not args.test_only:
+            raise RuntimeError(
+                'SNORM_ASAN_ALPHA_ORACLE_AUDIT requires --test-only'
+            )
+        if (_experiment_name != 'ASAN_A0'
+                or _input_normalizer != 'asan'):
+            raise RuntimeError(
+                'ASAN alpha oracle requires SNORM_EXPERIMENT=ASAN_A0 '
+                'and SNORM_INPUT_NORMALIZER=asan'
+            )
+        _alpha_conflicts = []
+        if _detector_only_ablation:
+            _alpha_conflicts.append('SNORM_DETECTOR_ONLY_ABLATION')
+        if _asan_only_ablation:
+            _alpha_conflicts.append('SNORM_ASAN_ONLY_ABLATION')
+        if _raw_frcnn_eval:
+            _alpha_conflicts.append('SNORM_RAW_FRCNN_EVAL')
+        if _asan_source_step_audit:
+            _alpha_conflicts.append('SNORM_ASAN_SOURCE_STEP_AUDIT')
+        if _source_d1_calibration_audit:
+            _alpha_conflicts.append(
+                'SNORM_SOURCE_D1_CALIBRATION_AUDIT'
+            )
+        if _adaptive_steps_v1:
+            _alpha_conflicts.append('SNORM_ADAPTIVE_STEPS_V1')
+        if _adaptive_steps_v2:
+            _alpha_conflicts.append('SNORM_ADAPTIVE_STEPS_V2')
+        if _step6_utility_audit:
+            _alpha_conflicts.append('SNORM_STEP6_UTILITY_AUDIT')
+        if _step6_oracle_audit:
+            _alpha_conflicts.append('SNORM_STEP6_ORACLE_AUDIT')
+        if _step6_signal_audit:
+            _alpha_conflicts.append('SNORM_STEP6_SIGNAL_AUDIT')
+        if _inference_ablation_steps != 0:
+            _alpha_conflicts.append('SNORM_INFERENCE_STEP_ABLATION')
+        if os.environ.get('SNORM_INFERENCE_AUDIT', '0') == '1':
+            _alpha_conflicts.append('SNORM_INFERENCE_AUDIT')
+        if _lambda_stat_ablation is not None:
+            _alpha_conflicts.append('SNORM_LAMBDA_STAT_ABLATION')
+        if _o1_o5_blend_alpha is not None:
+            _alpha_conflicts.append('SNORM_O1_O5_BLEND_ABLATION')
+        if os.environ.get('SNORM_ABLATION', 'full') != 'full':
+            _alpha_conflicts.append('SNORM_ABLATION')
+        if _alpha_conflicts:
+            raise RuntimeError(
+                'SNORM_ASAN_ALPHA_ORACLE_AUDIT conflicts with: %s'
+                % ', '.join(_alpha_conflicts)
+            )
+        if dist_utils.get_world_size() != 1:
+            raise RuntimeError(
+                'ASAN alpha oracle audit requires single-process evaluation'
+            )
+        if os.environ.get(
+                'SNORM_ASAN_DEGRADATION', 'mixed'
+        ).strip().lower() != 'mixed':
+            raise RuntimeError(
+                'ASAN alpha oracle audit requires mixed degradation'
+            )
+        if int(os.environ.get('SNORM_STEPS', '6')) != 6:
+            raise RuntimeError(
+                'ASAN alpha oracle audit requires SNORM_STEPS=6'
+            )
+        if abs(float(os.environ.get(
+                'SNORM_RES_W', '0.6')) - 0.6) > 1e-12:
+            raise RuntimeError(
+                'ASAN alpha oracle audit requires SNORM_RES_W=0.6'
+            )
+        if os.environ.get('SNORM_STEP6_SRC', '5') != '5':
+            raise RuntimeError(
+                'ASAN alpha oracle audit requires SNORM_STEP6_SRC=5'
+            )
+        if os.environ.get('SNORM_KERNEL_MODE', 'default') != 'default':
+            raise RuntimeError(
+                'ASAN alpha oracle audit requires default kernels'
+            )
+        if abs(float(os.environ.get(
+                'SNORM_EMA', '0.85')) - 0.85) > 1e-12:
+            raise RuntimeError(
+                'ASAN alpha oracle audit requires SNORM_EMA=0.85'
+            )
+        _asan_alpha_expected_checkpoint = os.path.abspath(
+            './debug/city_2_foggy/ASAN_A0_sourceonly_ddp3/'
+            'ASAN_A0/asan_epoch_01.pth'
+        )
+        if os.path.abspath(os.environ.get(
+                'SNORM_ASAN_CHECKPOINT', ''
+        )) != _asan_alpha_expected_checkpoint:
+            raise RuntimeError(
+                'ASAN alpha oracle audit requires epoch01 checkpoint: %s'
+                % _asan_alpha_expected_checkpoint
+            )
+        os.environ[
+            '_SNORM_ASAN_ALPHA_ORACLE_AUDIT_ALLOWED'
+        ] = '1'
+        print('[ASAN ALPHA ORACLE AUDIT] source-only')
+        print(
+            '[ASAN ALPHA ORACLE AUDIT] dataset=bdd_daytime_clear_train'
+        )
+        print('[ASAN ALPHA ORACLE AUDIT] degradation=mixed')
+        print('[ASAN ALPHA ORACLE AUDIT] seed=1337')
+        print('[ASAN ALPHA ORACLE AUDIT] target loaders=DISABLED')
+        print(
+            '[ASAN ALPHA ORACLE AUDIT] alphas=0.00,0.25,0.50,0.75,1.00'
+        )
+        print(
+            '[ASAN ALPHA ORACLE AUDIT] detector='
+            'frozen ResNet101 + rpn_norm + box_head_norm'
+        )
+    else:
+        os.environ.pop(
+            '_SNORM_ASAN_ALPHA_ORACLE_AUDIT_ALLOWED', None
+        )
+
     _asan_a0 = _experiment_name == 'ASAN_A0'
     _asan_a0_training = _asan_a0 and not args.test_only
     if _asan_a0 or _input_normalizer == 'asan':
@@ -2733,6 +2863,7 @@ def main(det_cfg, args):
             or _adaptive_steps_v2
             or _asan_source_step_audit
             or _asan_only_ablation
+            or _asan_alpha_oracle_audit
         )
         if (args.test_only and not _asan_test_override and (
                 int(os.environ.get('SNORM_STEPS', '6')) != 6
@@ -2740,7 +2871,7 @@ def main(det_cfg, args):
             raise RuntimeError(
                 'ASAN_A0 evaluation requires fixed original Step6 unless '
                 'running source D1 calibration, APR V2, source step audit, '
-                'or ASAN-only ablation'
+                'or ASAN-only/alpha-oracle audit'
             )
 
     _step6_candidate_audit = bool(
@@ -2790,6 +2921,7 @@ def main(det_cfg, args):
     # 加载测试数据；source calibration 使用 source images + eval transforms。
     source_calibration_loader = None
     source_step_audit_loader = None
+    alpha_oracle_audit_loader = None
     test_loaders = None
     if _source_d1_calibration_audit:
         source_loaders = build_data_loaders(
@@ -2821,6 +2953,24 @@ def main(det_cfg, args):
                 'bdd_daytime_clear_train'):
             raise RuntimeError(
                 'ASAN source step audit target loader construction detected'
+            )
+    elif _asan_alpha_oracle_audit:
+        source_loaders = build_data_loaders(
+            ['bdd_daytime_clear_train'],
+            transforms=det_cfg.INPUT.TRANSFORMS_TEST,
+            is_train=False,
+            distributed=False,
+            num_workers=0,
+        )
+        if len(source_loaders) != 1:
+            raise RuntimeError(
+                'ASAN alpha oracle requires exactly one source loader'
+            )
+        alpha_oracle_audit_loader = source_loaders[0]
+        if alpha_oracle_audit_loader.dataset.dataset_name != (
+                'bdd_daytime_clear_train'):
+            raise RuntimeError(
+                'ASAN alpha oracle target loader construction detected'
             )
     elif _asan_a0_training:
         # Strict SDG: never construct Fog/Night loaders during A0 training.
@@ -3011,16 +3161,17 @@ def main(det_cfg, args):
         './debug/city_2_foggy/'
         'E2_R1_head_refine_lr5e6/E1/best.pth'
     )
-    if _detector_only_ablation or _asan_only_ablation:
+    if (_detector_only_ablation or _asan_only_ablation
+            or _asan_alpha_oracle_audit):
         if os.path.abspath(_load_path or '') != _detector_only_checkpoint:
             raise RuntimeError(
-                'Detector-only/ASAN-only ablation requires the R1 '
+                'Detector-only/ASAN-only/alpha-oracle requires the R1 '
                 'checkpoint: %s'
                 % _detector_only_checkpoint
             )
         if _is_small_anchor_a:
             raise RuntimeError(
-                'Detector-only/ASAN-only ablation requires '
+                'Detector-only/ASAN-only/alpha-oracle requires '
                 'STANDARD_EXACT_LOAD; '
                 'anchor compatibility conversion is forbidden'
             )
@@ -3262,7 +3413,7 @@ def main(det_cfg, args):
                     '[ASAN A0 CHECKPOINT] base model loaded; '
                     'ASAN is the only permitted new module'
                 )
-                if _asan_only_ablation:
+                if _asan_only_ablation or _asan_alpha_oracle_audit:
                     _detector_required_prefixes = (
                         'teacher.backbone_0.',
                         'teacher.backbone_1.',
@@ -3287,19 +3438,25 @@ def main(det_cfg, args):
                     if (_detector_missing_prefixes
                             or _detector_missing_loaded):
                         raise RuntimeError(
-                            'ASAN-only R1 detector load mismatch: '
+                            'ASAN diagnostic R1 detector load mismatch: '
                             'missing_groups=%s missing_keys=%s'
                             % (
                                 _detector_missing_prefixes,
                                 _detector_missing_loaded,
                             )
                         )
-                    print(
-                        '[ASAN ONLY ABLATION] detector checkpoint mode='
-                        'STANDARD_EXACT_LOAD'
+                    _asan_detector_log_prefix = (
+                        '[ASAN ALPHA ORACLE AUDIT]'
+                        if _asan_alpha_oracle_audit
+                        else '[ASAN ONLY ABLATION]'
                     )
                     print(
-                        '[ASAN ONLY ABLATION] detector groups loaded: '
+                        _asan_detector_log_prefix
+                        + ' detector checkpoint mode=STANDARD_EXACT_LOAD'
+                    )
+                    print(
+                        _asan_detector_log_prefix
+                        + ' detector groups loaded: '
                         'backbone_0..3 / rpn_norm / box_head_norm'
                     )
 
@@ -3433,6 +3590,13 @@ def main(det_cfg, args):
                     'ASAN-only ablation must load epoch01: %s'
                     % _asan_only_expected_checkpoint
                 )
+            if (_asan_alpha_oracle_audit
+                    and os.path.abspath(_asan_checkpoint_path)
+                    != _asan_alpha_expected_checkpoint):
+                raise RuntimeError(
+                    'ASAN alpha oracle must load epoch01: %s'
+                    % _asan_alpha_expected_checkpoint
+                )
             _asan_checkpoint = torch.load(
                 _asan_checkpoint_path, map_location='cpu'
             )
@@ -3467,6 +3631,12 @@ def main(det_cfg, args):
             if _asan_only_ablation and dist_utils.is_main_process():
                 print(
                     '[ASAN ONLY ABLATION] epoch01 ASAN parameters '
+                    'loaded strictly: teacher.proj_norm.asan.*'
+                )
+            if (_asan_alpha_oracle_audit
+                    and dist_utils.is_main_process()):
+                print(
+                    '[ASAN ALPHA ORACLE AUDIT] epoch01 ASAN parameters '
                     'loaded strictly: teacher.proj_norm.asan.*'
                 )
         print('checkpoint load completed')
@@ -3598,6 +3768,16 @@ def main(det_cfg, args):
                     './debug/asan_source_step_audit',
                 ),
                 max_samples=_source_step_max_samples,
+            )
+        elif _asan_alpha_oracle_audit:
+            run_asan_alpha_oracle_audit(
+                model_det,
+                alpha_oracle_audit_loader,
+                device,
+                os.environ.get(
+                    'SNORM_ASAN_ALPHA_ORACLE_AUDIT_DIR',
+                    './debug/asan_alpha_oracle_audit',
+                ),
             )
         else:
             evaluation(

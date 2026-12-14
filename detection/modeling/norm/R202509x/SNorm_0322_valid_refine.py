@@ -1303,14 +1303,26 @@ class SNorm(nn.Module):
             _asan_source_step_audit = (
                 os.environ.get('SNORM_ASAN_SOURCE_STEP_AUDIT', '0') == '1'
             )
-            if _asan_source_step_audit:
+            _asan_alpha_oracle_audit = (
+                os.environ.get('SNORM_ASAN_ALPHA_ORACLE_AUDIT', '0') == '1'
+            )
+            if _asan_source_step_audit or _asan_alpha_oracle_audit:
                 if (self.training
                         or self._input_normalizer != 'asan'
-                        or os.environ.get(
-                            '_SNORM_ASAN_SOURCE_STEP_AUDIT_ALLOWED', '0'
-                        ) != '1'):
+                        or (
+                            _asan_source_step_audit
+                            and os.environ.get(
+                                '_SNORM_ASAN_SOURCE_STEP_AUDIT_ALLOWED', '0'
+                            ) != '1'
+                        )
+                        or (
+                            _asan_alpha_oracle_audit
+                            and os.environ.get(
+                                '_SNORM_ASAN_ALPHA_ORACLE_AUDIT_ALLOWED', '0'
+                            ) != '1'
+                        )):
                     raise RuntimeError(
-                        'ASAN source step audit requires the explicit '
+                        'ASAN source diagnostic requires the explicit '
                         'source-only --test-only authorization path'
                     )
                 _degradation_mode = os.environ.get(
@@ -1331,6 +1343,9 @@ class SNorm(nn.Module):
                 feats_0 = self._apply_input_normalizer(
                     feats, legacy_ema=0.0
                 )
+            _asan_alpha_anchor = (
+                feats_0.detach() if _asan_alpha_oracle_audit else None
+            )
             save_im0 = feats_0.clone()
 
             _kernel_mode = os.environ.get('SNORM_KERNEL_MODE', 'default')
@@ -1742,6 +1757,7 @@ class SNorm(nn.Module):
                     if _asan_source_step_audit else None
                 )
                 _asan_source_step_d1 = None
+                _asan_alpha_d1 = None
                 if _asan_source_step_audit:
                     with torch.no_grad():
                         _asan_source_step_d1 = (
@@ -1749,6 +1765,11 @@ class SNorm(nn.Module):
                                 output.detach(), save_im0.detach()
                             ).detach().cpu().tolist()
                         )
+                if _asan_alpha_oracle_audit:
+                    with torch.no_grad():
+                        _asan_alpha_d1 = self._normalized_l1_per_sample(
+                            output.detach(), save_im0.detach()
+                        ).detach().cpu().tolist()
                 _step6_utility_step5 = None
                 _step6_utility_step6 = None
                 _adaptive_step1_output = None
@@ -2032,6 +2053,14 @@ class SNorm(nn.Module):
 
             output = self.norm_forward(output)
             output_dict = {'feature_dict': feats_mem, 'weight_dict': [None]}
+            if _asan_alpha_oracle_audit:
+                if _asan_alpha_anchor is None or _asan_alpha_d1 is None:
+                    raise RuntimeError(
+                        'ASAN alpha oracle tensors were not produced'
+                    )
+                output_dict['asan_alpha_anchor'] = _asan_alpha_anchor
+                output_dict['asan_alpha_step6'] = output.detach()
+                output_dict['asan_alpha_d1'] = _asan_alpha_d1
             if _asan_source_step_audit:
                 if sorted(_asan_source_step_outputs.keys()) != list(range(1, 7)):
                     raise RuntimeError(

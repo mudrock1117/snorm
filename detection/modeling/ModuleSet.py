@@ -1508,6 +1508,81 @@ class ModuleSet(nn.Module):
                 
             features_norm, feat_dict = self.dist_prog(features_prev.detach(), targets, stride=8, domain=domain, \
             use_dbiase=use_dbiase, moe_mode=moe_mode, moe_mark=moe_mark)
+            if os.environ.get(
+                    'SNORM_ASAN_ALPHA_ORACLE_AUDIT', '0') == '1':
+                if (self.training or os.environ.get(
+                        '_SNORM_ASAN_ALPHA_ORACLE_AUDIT_ALLOWED', '0'
+                ) != '1'):
+                    raise RuntimeError(
+                        'ASAN alpha oracle audit is source-only test/eval'
+                    )
+                anchor = feat_dict.pop('asan_alpha_anchor', None)
+                step6 = feat_dict.pop('asan_alpha_step6', None)
+                alpha_d1 = feat_dict.pop('asan_alpha_d1', None)
+                if anchor is None or step6 is None or alpha_d1 is None:
+                    raise RuntimeError(
+                        'ASAN alpha oracle tensors are incomplete'
+                    )
+                alpha_grid = (
+                    ('000', 0.00), ('025', 0.25), ('050', 0.50),
+                    ('075', 0.75), ('100', 1.00),
+                )
+                alpha_detections = {}
+                endpoint_errors = {}
+                final_outputs = None
+                with torch.no_grad():
+                    residual = step6 - anchor
+                    for alpha_tag, alpha in alpha_grid:
+                        if alpha == 0.0:
+                            candidate = anchor
+                        elif alpha == 1.0:
+                            candidate = step6
+                        else:
+                            candidate = anchor + alpha * residual
+                        if alpha == 0.0:
+                            endpoint_errors['alpha0'] = float(
+                                (candidate - anchor).abs().max().item()
+                            )
+                        elif alpha == 1.0:
+                            endpoint_errors['alpha1'] = float(
+                                (candidate - step6).abs().max().item()
+                            )
+                        candidate_outputs = (
+                            self._forward_trained_norm_detector(
+                                images, candidate, img_metas, targets,
+                                results_parameters=results_parameters,
+                                test_exm=test_exm,
+                            )
+                        )
+                        alpha_detections[alpha_tag] = [
+                            {
+                                key: (
+                                    value.detach().cpu()
+                                    if isinstance(value, torch.Tensor)
+                                    else value
+                                )
+                                for key, value in detection.items()
+                            }
+                            for detection
+                            in candidate_outputs['dets_w']
+                        ]
+                        if alpha == 1.0:
+                            final_outputs = candidate_outputs
+                        else:
+                            del candidate_outputs
+                    del residual
+                if (endpoint_errors.get('alpha0', 1.0) > 1e-12
+                        or endpoint_errors.get('alpha1', 1.0) > 1e-12):
+                    raise RuntimeError(
+                        'ASAN alpha oracle endpoint equivalence failed: %s'
+                        % endpoint_errors
+                    )
+                self._asan_alpha_oracle_audit_batch = {
+                    'detections': alpha_detections,
+                    'd1': list(alpha_d1),
+                    'endpoint_errors': endpoint_errors,
+                }
+                return final_outputs
             if os.environ.get('SNORM_ASAN_SOURCE_STEP_AUDIT', '0') == '1':
                 if (self.training or os.environ.get(
                         '_SNORM_ASAN_SOURCE_STEP_AUDIT_ALLOWED', '0') != '1'):
