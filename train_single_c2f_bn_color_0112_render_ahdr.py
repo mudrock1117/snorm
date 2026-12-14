@@ -1,6 +1,7 @@
 import argparse
 import csv
 import datetime
+import hashlib
 import math
 import os
 import time
@@ -9,6 +10,360 @@ import itertools
 import random
 import signal
 import subprocess
+
+
+def _asan_alpha_oracle_parse_flag(name, default='0'):
+    raw = os.environ.get(name, default).strip()
+    if raw not in ('0', '1'):
+        raise ValueError('%s must be 0 or 1, got %s' % (name, raw))
+    return int(raw)
+
+
+def _asan_alpha_oracle_read_summary(path):
+    values = {}
+    with open(path, 'r') as stream:
+        for line in stream:
+            line = line.strip()
+            if not line or '=' not in line:
+                continue
+            key, value = line.split('=', 1)
+            if key in values:
+                raise RuntimeError(
+                    'Duplicate summary key %s in %s' % (key, path)
+                )
+            values[key] = value
+    return values
+
+
+def _asan_alpha_oracle_merge_shards():
+    num_shards = int(os.environ.get(
+        'SNORM_ASAN_ALPHA_ORACLE_NUM_SHARDS', '1'
+    ))
+    if num_shards <= 1:
+        raise RuntimeError(
+            'SNORM_ASAN_ALPHA_ORACLE_MERGE requires '
+            'SNORM_ASAN_ALPHA_ORACLE_NUM_SHARDS > 1'
+        )
+    output_dir = os.environ.get(
+        'SNORM_ASAN_ALPHA_ORACLE_AUDIT_DIR',
+        './debug/asan_alpha_oracle_audit',
+    )
+    fieldnames = [
+        'sample_id', 'd1',
+        'utility_alpha_000', 'utility_alpha_025',
+        'utility_alpha_050', 'utility_alpha_075',
+        'utility_alpha_100', 'best_alpha', 'best_utility',
+        'delta_best_vs_alpha100',
+    ]
+    alpha_grid = (
+        ('000', 0.00), ('025', 0.25), ('050', 0.50),
+        ('075', 0.75), ('100', 1.00),
+    )
+    merged_rows = []
+    seen_sample_ids = set()
+    declared_seed = None
+    declared_global_count = None
+    endpoint_alpha0_max = 0.0
+    endpoint_alpha1_max = 0.0
+
+    for shard_id in range(num_shards):
+        suffix = 'shard%02d_of_%02d' % (shard_id, num_shards)
+        csv_path = os.path.join(
+            output_dir, 'asan_alpha_oracle_audit_%s.csv' % suffix
+        )
+        summary_path = os.path.join(
+            output_dir, 'asan_alpha_oracle_summary_%s.txt' % suffix
+        )
+        if not os.path.isfile(csv_path):
+            raise RuntimeError('Missing shard CSV: %s' % csv_path)
+        if not os.path.isfile(summary_path):
+            raise RuntimeError('Missing shard summary: %s' % summary_path)
+
+        summary = _asan_alpha_oracle_read_summary(summary_path)
+        required_summary_keys = (
+            'dataset', 'source_only', 'degradation', 'NUM_SHARDS',
+            'SHARD_ID', 'seed', 'global_candidate_count',
+            'processed_sample_count', 'unique_sample_count',
+            'endpoint_alpha0_max_abs', 'endpoint_alpha1_max_abs',
+            'shard_summary_is_final',
+        )
+        missing_keys = [
+            key for key in required_summary_keys if key not in summary
+        ]
+        if missing_keys:
+            raise RuntimeError(
+                'Shard summary missing keys %s: %s'
+                % (','.join(missing_keys), summary_path)
+            )
+        if (summary['dataset'] != 'bdd_daytime_clear_train'
+                or summary['source_only'] != 'True'
+                or summary['degradation'] != 'mixed'):
+            raise RuntimeError(
+                'Shard summary is not the required source-only mixed audit: '
+                '%s' % summary_path
+            )
+        if int(summary['NUM_SHARDS']) != num_shards:
+            raise RuntimeError('NUM_SHARDS mismatch: %s' % summary_path)
+        if int(summary['SHARD_ID']) != shard_id:
+            raise RuntimeError('SHARD_ID mismatch: %s' % summary_path)
+        if summary['shard_summary_is_final'] != 'False':
+            raise RuntimeError(
+                'Expected non-final shard summary: %s' % summary_path
+            )
+        shard_seed = int(summary['seed'])
+        global_count = int(summary['global_candidate_count'])
+        processed_count = int(summary['processed_sample_count'])
+        unique_count = int(summary['unique_sample_count'])
+        if processed_count < 0 or unique_count < 0 or global_count < 1:
+            raise RuntimeError(
+                'Invalid shard counts in %s' % summary_path
+            )
+        if declared_seed is None:
+            declared_seed = shard_seed
+            declared_global_count = global_count
+        elif (declared_seed != shard_seed
+                or declared_global_count != global_count):
+            raise RuntimeError(
+                'Shard seed/global count metadata mismatch: %s'
+                % summary_path
+            )
+        endpoint0 = float(summary['endpoint_alpha0_max_abs'])
+        endpoint1 = float(summary['endpoint_alpha1_max_abs'])
+        if (not math.isfinite(endpoint0)
+                or not math.isfinite(endpoint1)
+                or endpoint0 < 0.0 or endpoint1 < 0.0):
+            raise RuntimeError(
+                'Invalid endpoint metadata in %s' % summary_path
+            )
+        endpoint_alpha0_max = max(endpoint_alpha0_max, endpoint0)
+        endpoint_alpha1_max = max(endpoint_alpha1_max, endpoint1)
+
+        shard_rows = []
+        shard_sample_ids = set()
+        with open(csv_path, 'r', newline='') as stream:
+            reader = csv.DictReader(stream)
+            if reader.fieldnames != fieldnames:
+                raise RuntimeError(
+                    'Shard CSV schema mismatch: %s' % csv_path
+                )
+            for row in reader:
+                sample_id = row['sample_id']
+                if not sample_id:
+                    raise RuntimeError(
+                        'Empty sample_id in %s' % csv_path
+                    )
+                if sample_id in shard_sample_ids:
+                    raise RuntimeError(
+                        'Duplicate sample_id within shard: %s' % sample_id
+                    )
+                if sample_id in seen_sample_ids:
+                    raise RuntimeError(
+                        'Duplicate sample_id across shards: %s' % sample_id
+                    )
+                expected_shard = (
+                    int(hashlib.sha1(
+                        sample_id.encode('utf-8')
+                    ).hexdigest()[:8], 16)
+                    % num_shards
+                )
+                if expected_shard != shard_id:
+                    raise RuntimeError(
+                        'sample_id %s belongs to shard %d, not %d'
+                        % (sample_id, expected_shard, shard_id)
+                    )
+                numeric_keys = fieldnames[1:]
+                numeric = {}
+                for key in numeric_keys:
+                    numeric[key] = float(row[key])
+                    if not math.isfinite(numeric[key]):
+                        raise RuntimeError(
+                            'Non-finite %s for sample_id %s'
+                            % (key, sample_id)
+                        )
+                utilities = [
+                    (alpha, numeric['utility_alpha_%s' % tag])
+                    for tag, alpha in alpha_grid
+                ]
+                expected_best_alpha, expected_best_utility = max(
+                    utilities, key=lambda item: (item[1], item[0])
+                )
+                if (abs(numeric['best_alpha'] - expected_best_alpha) > 1e-12
+                        or abs(numeric['best_utility']
+                               - expected_best_utility) > 1e-10
+                        or abs(
+                            numeric['delta_best_vs_alpha100']
+                            - (
+                                expected_best_utility
+                                - numeric['utility_alpha_100']
+                            )
+                        ) > 1e-10):
+                    raise RuntimeError(
+                        'Inconsistent oracle fields for sample_id %s'
+                        % sample_id
+                    )
+                shard_sample_ids.add(sample_id)
+                seen_sample_ids.add(sample_id)
+                shard_rows.append(row)
+        if (len(shard_rows) != processed_count
+                or len(shard_sample_ids) != unique_count):
+            raise RuntimeError(
+                'Shard CSV/summary count mismatch: %s' % csv_path
+            )
+        merged_rows.extend(shard_rows)
+
+    if len(merged_rows) != declared_global_count:
+        raise RuntimeError(
+            'Merged row count %d does not match global_candidate_count %d'
+            % (len(merged_rows), declared_global_count)
+        )
+    merged_rows.sort(key=lambda row: row['sample_id'])
+    sample_count = len(merged_rows)
+    utility_sums = {tag: 0.0 for tag, _ in alpha_grid}
+    best_counts = {tag: 0 for tag, _ in alpha_grid}
+    best_d1 = {tag: [] for tag, _ in alpha_grid}
+    less_than_one_d1 = []
+    alpha_one_best_d1 = []
+    alpha100_vs_alpha000 = {'win': 0, 'tie': 0, 'loss': 0}
+    oracle_utility_sum = 0.0
+
+    for row in merged_rows:
+        d1 = float(row['d1'])
+        best_alpha = float(row['best_alpha'])
+        best_utility = float(row['best_utility'])
+        oracle_utility_sum += best_utility
+        for tag, alpha in alpha_grid:
+            utility_sums[tag] += float(row['utility_alpha_%s' % tag])
+            if abs(best_alpha - alpha) <= 1e-12:
+                best_counts[tag] += 1
+                best_d1[tag].append(d1)
+        if best_alpha < 1.0:
+            less_than_one_d1.append(d1)
+        else:
+            alpha_one_best_d1.append(d1)
+        difference = (
+            float(row['utility_alpha_100'])
+            - float(row['utility_alpha_000'])
+        )
+        if abs(difference) <= 1e-12:
+            alpha100_vs_alpha000['tie'] += 1
+        elif difference > 0.0:
+            alpha100_vs_alpha000['win'] += 1
+        else:
+            alpha100_vs_alpha000['loss'] += 1
+
+    mean_utilities = {
+        tag: utility_sums[tag] / float(sample_count)
+        for tag, _ in alpha_grid
+    }
+    oracle_mean = oracle_utility_sum / float(sample_count)
+    alpha100_mean = mean_utilities['100']
+    oracle_gain = oracle_mean - alpha100_mean
+    gain_percentage = (
+        100.0 * oracle_gain / abs(alpha100_mean)
+        if alpha100_mean != 0.0 else 0.0
+    )
+    overall_best_alpha = max(
+        alpha_grid,
+        key=lambda item: (mean_utilities[item[0]], item[1]),
+    )[1]
+
+    def _mean(values):
+        return (
+            float(sum(values)) / float(len(values)) if values else 0.0
+        )
+
+    os.makedirs(output_dir, exist_ok=True)
+    final_csv_path = os.path.join(
+        output_dir, 'asan_alpha_oracle_audit.csv'
+    )
+    with open(final_csv_path, 'w', newline='') as stream:
+        writer = csv.DictWriter(stream, fieldnames=fieldnames)
+        writer.writeheader()
+        writer.writerows(merged_rows)
+
+    summary_lines = [
+        'dataset=bdd_daytime_clear_train',
+        'source_only=True',
+        'degradation=mixed',
+        'NUM_SHARDS=%d' % num_shards,
+        'seed=%d' % declared_seed,
+        'global_candidate_count=%d' % declared_global_count,
+        'processed_sample_count=%d' % sample_count,
+        'unique_sample_count=%d' % len(seen_sample_ids),
+        'N=%d' % sample_count,
+        'utility=(class-consistent matched recall + mean matched IoU + '
+        'mean matched confidence) / 3',
+        'endpoint_alpha0_max_abs=%.12g' % endpoint_alpha0_max,
+        'endpoint_alpha1_max_abs=%.12g' % endpoint_alpha1_max,
+        'merged_summary_is_final=True',
+    ]
+    for tag, alpha in alpha_grid:
+        summary_lines.append(
+            'alpha=%.2f mean_utility=%.10f best_count=%d '
+            'best_ratio=%.10f mean_d1=%.10f'
+            % (
+                alpha, mean_utilities[tag], best_counts[tag],
+                float(best_counts[tag]) / float(sample_count),
+                _mean(best_d1[tag]),
+            )
+        )
+    summary_lines.extend([
+        'overall_best_fixed_alpha=%.2f' % overall_best_alpha,
+        'alpha1_mean_utility=%.10f' % alpha100_mean,
+        'oracle_alpha_mean_utility=%.10f' % oracle_mean,
+        'oracle_gain_over_alpha1=%.10f' % oracle_gain,
+        'oracle_gain_percentage=%.10f' % gain_percentage,
+        'oracle_gain_exceeds_step2_step6_0.0017=%s'
+        % str(oracle_gain > 0.0017),
+        'alpha1_vs_alpha0 win=%d tie=%d loss=%d'
+        % (
+            alpha100_vs_alpha000['win'],
+            alpha100_vs_alpha000['tie'],
+            alpha100_vs_alpha000['loss'],
+        ),
+        'alpha_less_than_1_count=%d ratio=%.10f mean_d1=%.10f'
+        % (
+            len(less_than_one_d1),
+            float(len(less_than_one_d1)) / float(sample_count),
+            _mean(less_than_one_d1),
+        ),
+        'alpha1_best_count=%d ratio=%.10f mean_d1=%.10f'
+        % (
+            len(alpha_one_best_d1),
+            float(len(alpha_one_best_d1)) / float(sample_count),
+            _mean(alpha_one_best_d1),
+        ),
+    ])
+    final_summary_path = os.path.join(
+        output_dir, 'asan_alpha_oracle_summary.txt'
+    )
+    with open(final_summary_path, 'w') as stream:
+        stream.write('\n'.join(summary_lines) + '\n')
+    print(
+        '[ASAN ALPHA ORACLE MERGE] shards=%d samples=%d csv=%s summary=%s'
+        % (
+            num_shards, sample_count,
+            final_csv_path, final_summary_path,
+        )
+    )
+
+
+_asan_alpha_oracle_merge = _asan_alpha_oracle_parse_flag(
+    'SNORM_ASAN_ALPHA_ORACLE_MERGE'
+)
+_asan_alpha_oracle_audit_early = _asan_alpha_oracle_parse_flag(
+    'SNORM_ASAN_ALPHA_ORACLE_AUDIT'
+)
+if _asan_alpha_oracle_merge and _asan_alpha_oracle_audit_early:
+    raise RuntimeError(
+        'SNORM_ASAN_ALPHA_ORACLE_MERGE conflicts with '
+        'SNORM_ASAN_ALPHA_ORACLE_AUDIT'
+    )
+if _asan_alpha_oracle_merge:
+    _asan_alpha_oracle_merge_shards()
+    raise SystemExit(0)
+
+
 import numpy as np
 
 # CUDA预初始化：在任何其他导入之前初始化CUDA，防止tensorflow导入失败污染CUDA上下文
@@ -2734,6 +3089,28 @@ def main(det_cfg, args):
                 'SNORM_ASAN_ALPHA_ORACLE_AUDIT conflicts with: %s'
                 % ', '.join(_alpha_conflicts)
             )
+        try:
+            _alpha_num_shards = int(os.environ.get(
+                'SNORM_ASAN_ALPHA_ORACLE_NUM_SHARDS', '1'
+            ))
+            _alpha_shard_id = int(os.environ.get(
+                'SNORM_ASAN_ALPHA_ORACLE_SHARD_ID', '0'
+            ))
+        except ValueError:
+            raise ValueError(
+                'SNORM_ASAN_ALPHA_ORACLE_NUM_SHARDS and '
+                'SNORM_ASAN_ALPHA_ORACLE_SHARD_ID must be integers'
+            )
+        if _alpha_num_shards < 1:
+            raise ValueError(
+                'SNORM_ASAN_ALPHA_ORACLE_NUM_SHARDS must be >= 1'
+            )
+        if (_alpha_shard_id < 0
+                or _alpha_shard_id >= _alpha_num_shards):
+            raise ValueError(
+                'SNORM_ASAN_ALPHA_ORACLE_SHARD_ID must satisfy '
+                '0 <= SHARD_ID < NUM_SHARDS'
+            )
         if dist_utils.get_world_size() != 1:
             raise RuntimeError(
                 'ASAN alpha oracle audit requires single-process evaluation'
@@ -2786,6 +3163,11 @@ def main(det_cfg, args):
         )
         print('[ASAN ALPHA ORACLE AUDIT] degradation=mixed')
         print('[ASAN ALPHA ORACLE AUDIT] seed=1337')
+        print(
+            '[ASAN ALPHA ORACLE AUDIT] shard=%d/%d'
+            % (_alpha_shard_id, _alpha_num_shards)
+        )
+        print('[ASAN ALPHA ORACLE AUDIT] process_mode=independent')
         print('[ASAN ALPHA ORACLE AUDIT] target loaders=DISABLED')
         print(
             '[ASAN ALPHA ORACLE AUDIT] alphas=0.00,0.25,0.50,0.75,1.00'

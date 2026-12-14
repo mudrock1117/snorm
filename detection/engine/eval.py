@@ -1,4 +1,5 @@
 import csv
+import hashlib
 import os
 import pickle
 import random
@@ -562,6 +563,22 @@ def run_asan_alpha_oracle_audit(model, data_loader, device, output_dir):
         raise RuntimeError(
             'ASAN alpha oracle audit requires single-process evaluation'
         )
+    num_shards = int(os.environ.get(
+        'SNORM_ASAN_ALPHA_ORACLE_NUM_SHARDS', '1'
+    ))
+    shard_id = int(os.environ.get(
+        'SNORM_ASAN_ALPHA_ORACLE_SHARD_ID', '0'
+    ))
+    if num_shards < 1:
+        raise ValueError(
+            'SNORM_ASAN_ALPHA_ORACLE_NUM_SHARDS must be >= 1'
+        )
+    if shard_id < 0 or shard_id >= num_shards:
+        raise ValueError(
+            'SNORM_ASAN_ALPHA_ORACLE_SHARD_ID must satisfy '
+            '0 <= SHARD_ID < NUM_SHARDS'
+        )
+
     model.eval()
     model_inner = model.module if hasattr(model, 'module') else model
     teacher = model_inner.teacher
@@ -580,12 +597,6 @@ def run_asan_alpha_oracle_audit(model, data_loader, device, output_dir):
     seed = int(os.environ.get(
         'SNORM_ASAN_ALPHA_ORACLE_AUDIT_SEED', '1337'
     ))
-    random.seed(seed)
-    np.random.seed(seed)
-    torch.manual_seed(seed)
-    if torch.cuda.is_available():
-        torch.cuda.manual_seed_all(seed)
-
     alpha_grid = (
         ('000', 0.00), ('025', 0.25), ('050', 0.50),
         ('075', 0.75), ('100', 1.00),
@@ -594,6 +605,8 @@ def run_asan_alpha_oracle_audit(model, data_loader, device, output_dir):
     best_counts = {tag: 0 for tag, _ in alpha_grid}
     best_d1 = {tag: [] for tag, _ in alpha_grid}
     rows = []
+    sample_ids = set()
+    global_candidate_count = 0
     oracle_utility_sum = 0.0
     less_than_one_d1 = []
     alpha_one_best_d1 = []
@@ -605,6 +618,33 @@ def run_asan_alpha_oracle_audit(model, data_loader, device, output_dir):
             raise RuntimeError(
                 'ASAN alpha oracle audit requires evaluation batch size 1'
             )
+        image_id = img_metas[0]['img_info']['id']
+        stable_sample_id = str(image_id)
+        global_candidate_count += 1
+        bucket = (
+            int(hashlib.sha1(
+                stable_sample_id.encode('utf-8')
+            ).hexdigest()[:8], 16)
+            % num_shards
+        )
+        if bucket != shard_id:
+            continue
+        if stable_sample_id in sample_ids:
+            raise RuntimeError(
+                'Duplicate source sample_id in shard: %s'
+                % stable_sample_id
+            )
+        sample_ids.add(stable_sample_id)
+
+        sample_seed = int(hashlib.sha1(
+            ('%d:%s' % (seed, stable_sample_id)).encode('utf-8')
+        ).hexdigest()[:8], 16)
+        random.seed(sample_seed)
+        np.random.seed(sample_seed)
+        torch.manual_seed(sample_seed)
+        if torch.cuda.is_available():
+            torch.cuda.manual_seed_all(sample_seed)
+
         images = images.to(device)
         model(images, img_metas, targets, moe_mode=7)
         batch = getattr(
@@ -662,9 +702,8 @@ def run_asan_alpha_oracle_audit(model, data_loader, device, output_dir):
             outcome = 'loss'
         alpha100_vs_alpha000[outcome] += 1
 
-        image_id = img_metas[0]['img_info']['id']
         row = {
-            'sample_id': image_id,
+            'sample_id': stable_sample_id,
             'd1': d1,
             'best_alpha': best_alpha,
             'best_utility': best_utility,
@@ -678,11 +717,21 @@ def run_asan_alpha_oracle_audit(model, data_loader, device, output_dir):
 
     sample_count = len(rows)
     if sample_count == 0:
-        raise RuntimeError('ASAN alpha oracle audit produced no samples')
+        raise RuntimeError(
+            'ASAN alpha oracle shard %d/%d produced no samples'
+            % (shard_id, num_shards)
+        )
+    if sample_count != len(sample_ids):
+        raise RuntimeError('ASAN alpha oracle shard sample IDs are not unique')
     os.makedirs(output_dir, exist_ok=True)
-    csv_path = os.path.join(
-        output_dir, 'asan_alpha_oracle_audit.csv'
-    )
+    if num_shards == 1:
+        csv_name = 'asan_alpha_oracle_audit.csv'
+        summary_name = 'asan_alpha_oracle_summary.txt'
+    else:
+        suffix = 'shard%02d_of_%02d' % (shard_id, num_shards)
+        csv_name = 'asan_alpha_oracle_audit_%s.csv' % suffix
+        summary_name = 'asan_alpha_oracle_summary_%s.txt' % suffix
+    csv_path = os.path.join(output_dir, csv_name)
     fieldnames = (
         ['sample_id', 'd1']
         + ['utility_alpha_%s' % tag for tag, _ in alpha_grid]
@@ -704,7 +753,7 @@ def run_asan_alpha_oracle_audit(model, data_loader, device, output_dir):
         100.0 * oracle_gain / abs(alpha100_mean)
         if alpha100_mean != 0.0 else 0.0
     )
-    overall_best_tag, overall_best_alpha = max(
+    _, overall_best_alpha = max(
         alpha_grid,
         key=lambda item: (mean_utilities[item[0]], item[1]),
     )
@@ -720,12 +769,18 @@ def run_asan_alpha_oracle_audit(model, data_loader, device, output_dir):
         'degradation=%s' % os.environ.get(
             'SNORM_ASAN_DEGRADATION', 'mixed'
         ),
+        'NUM_SHARDS=%d' % num_shards,
+        'SHARD_ID=%d' % shard_id,
         'seed=%d' % seed,
+        'global_candidate_count=%d' % global_candidate_count,
+        'processed_sample_count=%d' % sample_count,
+        'unique_sample_count=%d' % len(sample_ids),
         'N=%d' % sample_count,
         'utility=(class-consistent matched recall + mean matched IoU + '
         'mean matched confidence) / 3',
         'endpoint_alpha0_max_abs=%.12g' % endpoint_max['alpha0'],
         'endpoint_alpha1_max_abs=%.12g' % endpoint_max['alpha1'],
+        'shard_summary_is_final=False',
     ]
     for alpha_tag, alpha in alpha_grid:
         summary_lines.append(
@@ -766,20 +821,24 @@ def run_asan_alpha_oracle_audit(model, data_loader, device, output_dir):
             _mean(alpha_one_best_d1),
         ),
     ])
-    summary_path = os.path.join(
-        output_dir, 'asan_alpha_oracle_summary.txt'
-    )
+    summary_path = os.path.join(output_dir, summary_name)
     with open(summary_path, 'w') as stream:
         stream.write('\n'.join(summary_lines) + '\n')
     print(
-        '[ASAN ALPHA ORACLE AUDIT] samples=%d csv=%s summary=%s'
-        % (sample_count, csv_path, summary_path)
+        '[ASAN ALPHA ORACLE AUDIT] shard=%d/%d samples=%d '
+        'global_candidates=%d csv=%s summary=%s'
+        % (
+            shard_id, num_shards, sample_count,
+            global_candidate_count, csv_path, summary_path,
+        )
     )
     return {
         'mean_utilities': mean_utilities,
         'oracle_mean': oracle_mean,
         'oracle_gain': oracle_gain,
         'overall_best_fixed_alpha': overall_best_alpha,
+        'num_shards': num_shards,
+        'shard_id': shard_id,
     }
 
 
