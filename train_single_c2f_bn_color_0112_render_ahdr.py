@@ -27,6 +27,11 @@ def _asan_alpha_oracle_read_summary(path):
             if not line or '=' not in line:
                 continue
             key, value = line.split('=', 1)
+            # Per-alpha display statistics intentionally repeat the alpha
+            # key once per candidate. Final merged statistics are recomputed
+            # from CSV rows, so these lines are not metadata.
+            if key == 'alpha':
+                continue
             if key in values:
                 raise RuntimeError(
                     'Duplicate summary key %s in %s' % (key, path)
