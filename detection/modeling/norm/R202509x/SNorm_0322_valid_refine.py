@@ -747,24 +747,70 @@ class SNorm(nn.Module):
         )
         return minimum + (maximum - minimum) * field
 
+    def _asan_record_degradation(self, name):
+        counts = getattr(self, '_asan_degradation_counts', None)
+        if counts is None:
+            counts = {
+                'haze_count': 0,
+                'lowlight_count': 0,
+                'color_count': 0,
+                'contrast_count': 0,
+                'mixed_chain_count': 0,
+            }
+            self._asan_degradation_counts = counts
+        counts[name] += 1
+
+    def asan_degradation_counts(self):
+        counts = getattr(self, '_asan_degradation_counts', {})
+        return {
+            'haze_count': int(counts.get('haze_count', 0)),
+            'lowlight_count': int(counts.get('lowlight_count', 0)),
+            'color_count': int(counts.get('color_count', 0)),
+            'contrast_count': int(counts.get('contrast_count', 0)),
+            'mixed_chain_count': int(counts.get('mixed_chain_count', 0)),
+        }
+
     def _asan_degrade_source(self, clean, mode):
+        no_lowlight_active = (
+            os.environ.get(
+                'SNORM_ASAN_DEGRADATION', 'mixed'
+            ).strip().lower() == 'no_lowlight'
+        )
+        if mode == 'no_lowlight':
+            names = ('haze', 'color', 'contrast')
+            order = torch.randperm(len(names))[:2]
+            first_name = names[int(order[0].item())]
+            second_name = names[int(order[1].item())]
+            self._asan_record_degradation('mixed_chain_count')
+            first, _ = self._asan_degrade_source(clean, first_name)
+            second, _ = self._asan_degrade_source(first, second_name)
+            return second, 'no_lowlight_{}_{}'.format(
+                first_name, second_name
+            )
         if mode == 'mixed':
             names = ('haze', 'low_light', 'color', 'contrast')
             order = torch.randperm(len(names))[:2]
             first_name = names[int(order[0].item())]
             second_name = names[int(order[1].item())]
+            self._asan_record_degradation('mixed_chain_count')
             first, _ = self._asan_degrade_source(clean, first_name)
             second, _ = self._asan_degrade_source(first, second_name)
             return second, 'mixed_{}_{}'.format(first_name, second_name)
+        if mode == 'low_light' and no_lowlight_active:
+            raise RuntimeError(
+                'NoLowLight prohibits the low_light degradation branch'
+            )
         rand = lambda channels=1: torch.rand(
             clean.size(0), channels, 1, 1,
             device=clean.device, dtype=clean.dtype,
         )
         if mode == 'haze':
+            self._asan_record_degradation('haze_count')
             transmission = self._asan_smooth_field(clean, 0.35, 0.90)
             atmosphere = 0.70 + 0.30 * rand(3)
             degraded = clean * transmission + atmosphere * (1.0 - transmission)
         elif mode == 'low_light':
+            self._asan_record_degradation('lowlight_count')
             exposure = 0.20 + 0.55 * rand()
             gamma = 1.30 + 1.20 * rand()
             illumination = self._asan_smooth_field(clean, 0.55, 1.0)
@@ -775,19 +821,21 @@ class SNorm(nn.Module):
             )
             degraded = degraded + torch.randn_like(clean) * (0.02 * rand())
         elif mode == 'color':
+            self._asan_record_degradation('color_count')
             degraded = (
                 clean * (0.70 + 0.60 * rand(3))
                 * (0.65 + 0.70 * rand())
                 + (-0.10 + 0.20 * rand(3))
             )
         elif mode == 'contrast':
+            self._asan_record_degradation('contrast_count')
             factor = 0.45 + 0.50 * rand()
             mean = clean.mean(dim=(2, 3), keepdim=True)
             degraded = mean + factor * (clean - mean)
         else:
             raise ValueError(
                 'SNORM_ASAN_DEGRADATION must be haze, low_light, color, '
-                'contrast, or mixed; got %s' % mode
+                'contrast, mixed, or no_lowlight; got %s' % mode
             )
         return torch.clamp(degraded, 0.0, 1.0), mode
 
