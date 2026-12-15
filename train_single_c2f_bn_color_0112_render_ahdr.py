@@ -1972,15 +1972,23 @@ a3_controller=None):
         print('[A3/A4/B1/B2] proj_norm frozen: skipped epoch state clipping/reset/compute_norm_parameters')
 
     if os.environ.get('SNORM_EXPERIMENT', 'E0') == 'ASAN_A0':
-        if os.environ.get(
-                'SNORM_ASAN_DEGRADATION', 'mixed'
-        ).strip().lower() == 'no_lowlight':
+        _asan_epoch_degradation = os.environ.get(
+            'SNORM_ASAN_DEGRADATION', 'mixed'
+        ).strip().lower()
+        if _asan_epoch_degradation in (
+                'no_lowlight', 'no_adverse_prior'):
+            _asan_epoch_label = (
+                'NoAdversePrior'
+                if _asan_epoch_degradation == 'no_adverse_prior'
+                else 'NoLowLight'
+            )
             for name, module in snorm_modules:
                 counts = module.asan_degradation_counts()
                 print(
-                    '[ASAN A0-NoLowLight] rank={} epoch={} module={} '
+                    '[ASAN A0-{}] rank={} epoch={} module={} '
                     'haze_count={} lowlight_count={} color_count={} '
                     'contrast_count={} mixed_chain_count={}'.format(
+                        _asan_epoch_label,
                         dist_utils.get_rank(), epoch, name,
                         counts['haze_count'],
                         counts['lowlight_count'],
@@ -1992,8 +2000,15 @@ a3_controller=None):
                 )
                 if counts['lowlight_count'] != 0:
                     raise RuntimeError(
-                        'ASAN A0-NoLowLight detected a prohibited '
-                        'lowlight operation on rank %d'
+                        'ASAN A0-%s detected a prohibited lowlight '
+                        'operation on rank %d'
+                        % (_asan_epoch_label, dist_utils.get_rank())
+                    )
+                if (_asan_epoch_degradation == 'no_adverse_prior'
+                        and counts['haze_count'] != 0):
+                    raise RuntimeError(
+                        'ASAN A0-NoAdversePrior detected a prohibited '
+                        'haze operation on rank %d'
                         % dist_utils.get_rank()
                     )
         print('[ASAN DEBUG] train_one_epoch normal return', flush=True)
@@ -3217,13 +3232,16 @@ def main(det_cfg, args):
     ).strip().lower()
     if _asan_degradation_mode not in (
             'haze', 'low_light', 'color', 'contrast',
-            'mixed', 'no_lowlight'):
+            'mixed', 'no_lowlight', 'no_adverse_prior'):
         raise ValueError(
             'SNORM_ASAN_DEGRADATION must be haze, low_light, color, '
-            'contrast, mixed, or no_lowlight; got %s'
+            'contrast, mixed, no_lowlight, or no_adverse_prior; got %s'
             % _asan_degradation_mode
         )
     _asan_no_lowlight = _asan_degradation_mode == 'no_lowlight'
+    _asan_no_adverse_prior = (
+        _asan_degradation_mode == 'no_adverse_prior'
+    )
     if _asan_no_lowlight:
         if not _asan_a0:
             raise RuntimeError(
@@ -3244,6 +3262,35 @@ def main(det_cfg, args):
         )
         print(
             '[ASAN A0-NoLowLight] lowlight operation prohibited'
+        )
+    if _asan_no_adverse_prior:
+        if not _asan_a0:
+            raise RuntimeError(
+                'no_adverse_prior is only valid with '
+                'SNORM_EXPERIMENT=ASAN_A0'
+            )
+        if (_asan_a0_training
+                and os.environ.get('SNORM_ASAN_CHECKPOINT', '').strip()):
+            raise RuntimeError(
+                'NoAdversePrior training requires fresh ASAN '
+                'initialization; SNORM_ASAN_CHECKPOINT must not be set'
+            )
+        print('[ASAN A0-NoAdversePrior] active')
+        print('[ASAN A0-NoAdversePrior] source_only=True')
+        print(
+            '[ASAN A0-NoAdversePrior] adverse_domain_prior=False'
+        )
+        print('[ASAN A0-NoAdversePrior] haze_prior=False')
+        print('[ASAN A0-NoAdversePrior] lowlight_prior=False')
+        print(
+            '[ASAN A0-NoAdversePrior] allowed operations='
+            'color,contrast'
+        )
+        print(
+            '[ASAN A0-NoAdversePrior] haze operation prohibited'
+        )
+        print(
+            '[ASAN A0-NoAdversePrior] lowlight operation prohibited'
         )
     if _asan_a0 or _input_normalizer == 'asan':
         _asan_debug_sync = os.environ.get(
@@ -3605,15 +3652,22 @@ def main(det_cfg, args):
         './debug/city_2_foggy/'
         'E2_R1_head_refine_lr5e6/E1/best.pth'
     )
-    if _asan_no_lowlight and _asan_a0_training:
+    if (_asan_no_lowlight or _asan_no_adverse_prior
+            ) and _asan_a0_training:
+        _asan_prior_ablation_name = (
+            'NoAdversePrior'
+            if _asan_no_adverse_prior else 'NoLowLight'
+        )
         if os.path.abspath(_load_path or '') != _detector_only_checkpoint:
             raise RuntimeError(
-                'ASAN A0-NoLowLight training must initialize from the '
-                'R1 checkpoint: %s' % _detector_only_checkpoint
+                'ASAN A0-%s training must initialize from the '
+                'R1 checkpoint: %s'
+                % (_asan_prior_ablation_name, _detector_only_checkpoint)
             )
         if _is_small_anchor_a:
             raise RuntimeError(
-                'ASAN A0-NoLowLight requires STANDARD_EXACT_LOAD'
+                'ASAN A0-%s requires STANDARD_EXACT_LOAD'
+                % _asan_prior_ablation_name
             )
     if (_detector_only_ablation or _asan_only_ablation
             or _asan_alpha_oracle_audit):
@@ -4123,7 +4177,9 @@ def main(det_cfg, args):
     _exp_wd = os.environ.get('SNORM_EXPERIMENT', 'E0')
     if _exp_wd != 'E0':
         _work_suffix = 'E2' if _exp_wd in ('A3', 'A4', 'B1', 'B2', 'C1', 'C2', 'C3', 'C3V2') else _exp_wd
-        if not (_exp_wd == 'ASAN_A0' and _asan_no_lowlight):
+        if not (
+                _exp_wd == 'ASAN_A0'
+                and (_asan_no_lowlight or _asan_no_adverse_prior)):
             work_dir = os.path.join(work_dir, _work_suffix)
 
         # Isolate CDFKD presets so checkpoints and evaluation logs do not mix.
@@ -4143,19 +4199,28 @@ def main(det_cfg, args):
                 f'work_dir={work_dir}'
             )
 
-        if _asan_no_lowlight and _asan_a0_training:
-            _no_lowlight_work_dir = os.path.abspath(
+        if (_asan_no_lowlight or _asan_no_adverse_prior
+                ) and _asan_a0_training:
+            _asan_prior_work_dir = os.path.abspath(
                 './debug/city_2_foggy/'
-                'ASAN_A0_NoLowLight_sourceonly_ddp3'
+                + (
+                    'ASAN_A0_NoAdversePrior_sourceonly_ddp3'
+                    if _asan_no_adverse_prior
+                    else 'ASAN_A0_NoLowLight_sourceonly_ddp3'
+                )
             )
-            if os.path.abspath(work_dir) != _no_lowlight_work_dir:
+            _asan_prior_label = (
+                'NoAdversePrior'
+                if _asan_no_adverse_prior else 'NoLowLight'
+            )
+            if os.path.abspath(work_dir) != _asan_prior_work_dir:
                 raise RuntimeError(
-                    'ASAN A0-NoLowLight requires isolated WORK_DIR: %s'
-                    % _no_lowlight_work_dir
+                    'ASAN A0-%s requires isolated WORK_DIR: %s'
+                    % (_asan_prior_label, _asan_prior_work_dir)
                 )
             print(
-                '[ASAN A0-NoLowLight] WORK_DIR=%s'
-                % work_dir
+                '[ASAN A0-%s] WORK_DIR=%s'
+                % (_asan_prior_label, work_dir)
             )
         os.makedirs(work_dir, exist_ok=True)
     if _exp_wd in ('D1', 'D2', 'D3', 'D4'):

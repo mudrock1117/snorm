@@ -771,11 +771,24 @@ class SNorm(nn.Module):
         }
 
     def _asan_degrade_source(self, clean, mode):
-        no_lowlight_active = (
-            os.environ.get(
-                'SNORM_ASAN_DEGRADATION', 'mixed'
-            ).strip().lower() == 'no_lowlight'
+        degradation_preset = os.environ.get(
+            'SNORM_ASAN_DEGRADATION', 'mixed'
+        ).strip().lower()
+        no_lowlight_active = degradation_preset == 'no_lowlight'
+        no_adverse_prior_active = (
+            degradation_preset == 'no_adverse_prior'
         )
+        if mode == 'no_adverse_prior':
+            names = ('color', 'contrast')
+            order = torch.randperm(len(names))
+            first_name = names[int(order[0].item())]
+            second_name = names[int(order[1].item())]
+            self._asan_record_degradation('mixed_chain_count')
+            first, _ = self._asan_degrade_source(clean, first_name)
+            second, _ = self._asan_degrade_source(first, second_name)
+            return second, 'no_adverse_prior_{}_{}'.format(
+                first_name, second_name
+            )
         if mode == 'no_lowlight':
             names = ('haze', 'color', 'contrast')
             order = torch.randperm(len(names))[:2]
@@ -796,9 +809,18 @@ class SNorm(nn.Module):
             first, _ = self._asan_degrade_source(clean, first_name)
             second, _ = self._asan_degrade_source(first, second_name)
             return second, 'mixed_{}_{}'.format(first_name, second_name)
-        if mode == 'low_light' and no_lowlight_active:
+        if mode == 'haze' and no_adverse_prior_active:
             raise RuntimeError(
-                'NoLowLight prohibits the low_light degradation branch'
+                'NoAdversePrior prohibits the haze degradation branch'
+            )
+        if mode == 'low_light' and (
+                no_lowlight_active or no_adverse_prior_active):
+            raise RuntimeError(
+                '%s prohibits the low_light degradation branch'
+                % (
+                    'NoAdversePrior'
+                    if no_adverse_prior_active else 'NoLowLight'
+                )
             )
         rand = lambda channels=1: torch.rand(
             clean.size(0), channels, 1, 1,
@@ -835,7 +857,8 @@ class SNorm(nn.Module):
         else:
             raise ValueError(
                 'SNORM_ASAN_DEGRADATION must be haze, low_light, color, '
-                'contrast, mixed, or no_lowlight; got %s' % mode
+                'contrast, mixed, no_lowlight, or no_adverse_prior; '
+                'got %s' % mode
             )
         return torch.clamp(degraded, 0.0, 1.0), mode
 
