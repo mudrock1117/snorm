@@ -942,7 +942,7 @@ class SNorm(nn.Module):
         # loss_dict contains only the optimization objective. The output
         # contract keeps graph-bearing components for explicit trainer audit.
         losses = {'asan_total': loss_total}
-        return losses, {
+        stats = {
             'degradation': sampled_mode,
             'loss_total': loss_total,
             'loss_rec': loss_rec,
@@ -952,6 +952,16 @@ class SNorm(nn.Module):
             'alpha_mean': alpha_mean,
             'debug_first': debug,
         }
+        if os.environ.get(
+                'SNORM_ASAN_FEATURE_CONSISTENCY', '0') == '1':
+            # Detector features consume the same [-1, 1] representation as
+            # formal inference.  The clean tensor is a detached reference;
+            # the restored tensor retains the ASAN graph.
+            stats['_feature_clean_input'] = self.norm_forward(
+                clean
+            ).detach()
+            stats['_feature_restored_input'] = self.norm_forward(restored)
+        return losses, stats
 
     def forward(self, feats, use_moe=False, use_moe_fusion=False, moe_mode=0, moe_mark=None, targets=None, force_eval_render=False, d1_det_checkpoint=False, cdfkd_joint_checkpoint=False):
         self._d1_det_checkpoint_active = bool(d1_det_checkpoint)

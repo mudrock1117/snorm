@@ -173,6 +173,69 @@ class FasterRCNN(nn.Module):
                 asan_losses, asan_stats = (
                     self.teacher.proj_norm.asan_training_objective(tc_images)
                 )
+                _asan_feature_consistency = (
+                    os.environ.get(
+                        'SNORM_ASAN_FEATURE_CONSISTENCY', '0'
+                    ) == '1'
+                )
+                if _asan_feature_consistency:
+                    if os.environ.get(
+                            'SNORM_ASAN_DEGRADATION', ''
+                    ).strip().lower() != 'no_adverse_prior':
+                        raise RuntimeError(
+                            'ASAN feature consistency requires '
+                            'SNORM_ASAN_DEGRADATION=no_adverse_prior'
+                        )
+                    _clean_input = asan_stats.pop(
+                        '_feature_clean_input', None
+                    )
+                    _restored_input = asan_stats.pop(
+                        '_feature_restored_input', None
+                    )
+                    if _clean_input is None or _restored_input is None:
+                        raise RuntimeError(
+                            'ASAN feature consistency inputs are missing'
+                        )
+                    # Both paths share the same frozen ResNet101 backbone.
+                    # Only the clean reference is no-grad; the restored path
+                    # must propagate through the frozen backbone into ASAN.
+                    with torch.no_grad():
+                        _clean_feature = (
+                            self.teacher.back_norm_wo_snorm(_clean_input)
+                        ).detach()
+                    _restored_feature = self.teacher.back_norm_wo_snorm(
+                        _restored_input
+                    )
+
+                    def _channel_rms_normalize(feature, eps=1e-6):
+                        feature_float = feature.float()
+                        rms = torch.sqrt(
+                            feature_float.pow(2).mean(
+                                dim=1, keepdim=True
+                            ) + eps
+                        )
+                        return feature_float / rms
+
+                    _clean_feature = _channel_rms_normalize(
+                        _clean_feature
+                    )
+                    _restored_feature = _channel_rms_normalize(
+                        _restored_feature
+                    )
+                    _loss_feat = F.l1_loss(
+                        _restored_feature, _clean_feature
+                    )
+                    _lambda_feat = float(os.environ.get(
+                        'SNORM_ASAN_LAMBDA_FEAT', '0.05'
+                    ))
+                    _weighted_feat = _lambda_feat * _loss_feat
+                    _loss_total = (
+                        asan_losses['asan_total'] + _weighted_feat
+                    )
+                    asan_losses['asan_total'] = _loss_total
+                    asan_stats['loss_total'] = _loss_total
+                    asan_stats['loss_feat'] = _loss_feat
+                    asan_stats['weighted_feat'] = _weighted_feat
                 loss_dict.update(asan_losses)
                 outputs['asan_a0'] = asan_stats
                 if asan_stats.get('debug_first', False):
