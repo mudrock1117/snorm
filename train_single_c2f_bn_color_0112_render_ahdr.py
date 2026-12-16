@@ -714,9 +714,22 @@ a3_controller=None):
                             'SNORM_ASAN_FEATURE_CONSISTENCY', '0'
                         ) == '1'
                     )
+                    _asan_a2_active = (
+                        _asan_a1_active
+                        and os.environ.get(
+                            'SNORM_ASAN_OBJECT_AWARE_FEAT', '0'
+                        ) == '1'
+                    )
                     if _asan_a1_active:
                         _required_as.update({
                             'loss_feat', 'weighted_feat',
+                        })
+                    if _asan_a2_active:
+                        _required_as.update({
+                            'loss_feat_obj', 'loss_feat_bg',
+                            'object_fraction', 'valid_object_images',
+                            'total_gt_boxes', 'object_mask_sum',
+                            'valid_mask_sum', 'mask_audit_passed',
                         })
                     _missing_as = sorted(_required_as - set(_as.keys()))
                     if _missing_as:
@@ -759,6 +772,66 @@ a3_controller=None):
                             torch.cuda.synchronize()
                     if (_asan_a1_active
                             and not asan_a1_gradient_checked):
+                        if _asan_a2_active:
+                            _a2_loss_obj = float(
+                                _as['loss_feat_obj'].detach().item()
+                            )
+                            _a2_loss_bg = float(
+                                _as['loss_feat_bg'].detach().item()
+                            )
+                            _a2_loss_feat = float(
+                                _as['loss_feat'].detach().item()
+                            )
+                            _a2_weighted_feat = float(
+                                _as['weighted_feat'].detach().item()
+                            )
+                            _a2_object_fraction = float(
+                                _as['object_fraction'].detach().item()
+                            )
+                            _a2_object_sum = float(
+                                _as['object_mask_sum'].item()
+                            )
+                            _a2_valid_sum = float(
+                                _as['valid_mask_sum'].item()
+                            )
+                            _a2_finite = all(math.isfinite(value) for value in (
+                                _a2_loss_obj, _a2_loss_bg,
+                                _a2_loss_feat, _a2_weighted_feat,
+                                _a2_object_fraction,
+                                _a2_object_sum, _a2_valid_sum,
+                            ))
+                            if not _a2_finite:
+                                raise RuntimeError(
+                                    '[ASAN A2] non-finite mask/loss audit'
+                                )
+                            if (not _as['mask_audit_passed']
+                                    or _a2_valid_sum <= 0.0
+                                    or _a2_object_fraction < 0.0
+                                    or _a2_object_fraction > 1.0 + 1e-6):
+                                raise RuntimeError(
+                                    '[ASAN A2] invalid object/valid mask audit'
+                                )
+                            if (int(_as['total_gt_boxes']) > 0
+                                    and _a2_object_sum <= 0.0):
+                                raise RuntimeError(
+                                    '[ASAN A2] GT batch has empty object mask'
+                                )
+                            if abs(
+                                    _a2_loss_feat
+                                    - (_a2_loss_obj + 0.1 * _a2_loss_bg)
+                            ) > 1e-6:
+                                raise RuntimeError(
+                                    '[ASAN A2] object-aware loss formula '
+                                    'mismatch'
+                                )
+                            if abs(
+                                    _a2_weighted_feat
+                                    - 0.05 * _a2_loss_feat
+                            ) > 1e-6:
+                                raise RuntimeError(
+                                    '[ASAN A2] weighted feature loss '
+                                    'mismatch'
+                                )
                         _a1_inner = (
                             model_det.module
                             if hasattr(model_det, 'module') else model_det
@@ -796,10 +869,13 @@ a3_controller=None):
                         _a1_ahdr_grad = _parameter_grad_norm(
                             _a1_ahdr_parameters
                         )
+                        _asan_feature_label = (
+                            'ASAN A2' if _asan_a2_active else 'ASAN A1'
+                        )
                         if _a1_asan_grad <= 0.0:
                             raise RuntimeError(
-                                '[ASAN A1] feature objective produced no '
-                                'ASAN gradient'
+                                '[%s] feature objective produced no '
+                                'ASAN gradient' % _asan_feature_label
                             )
                         _a1_frozen_groups = (
                             ('backbone', _a1_backbone_parameters,
@@ -814,19 +890,22 @@ a3_controller=None):
                                     parameter.requires_grad
                                     for parameter in _a1_parameters):
                                 raise RuntimeError(
-                                    '[ASAN A1] %s parameters are trainable'
-                                    % _a1_name
+                                    '[%s] %s parameters are trainable'
+                                    % (_asan_feature_label, _a1_name)
                                 )
                             if _a1_grad_norm != 0.0:
                                 raise RuntimeError(
-                                    '[ASAN A1] frozen %s received gradient '
-                                    '%.6e'
-                                    % (_a1_name, _a1_grad_norm)
+                                    '[%s] frozen %s received gradient %.6e'
+                                    % (
+                                        _asan_feature_label, _a1_name,
+                                        _a1_grad_norm,
+                                    )
                                 )
                         print(
-                            '[ASAN A1 GRADIENT AUDIT] '
+                            '[{} GRADIENT AUDIT] '
                             'asan={:.6e} backbone={:.6e} rpn={:.6e} '
                             'roi={:.6e} ahdr={:.6e}'.format(
+                                _asan_feature_label,
                                 _a1_asan_grad, _a1_backbone_grad,
                                 _a1_rpn_grad, _a1_roi_grad,
                                 _a1_ahdr_grad,
@@ -837,7 +916,43 @@ a3_controller=None):
                     metric_logger.update(asan_total=total_as)
                     if (dist_utils.is_main_process()
                             and global_step % max(1, print_freq) == 0):
-                        if _asan_a1_active:
+                        if _asan_a2_active:
+                            print(
+                                '[ASAN A2 TRAIN] step={} degradation={} '
+                                'asan_total={:.6f} asan_rec={:.6f} '
+                                'asan_ssim={:.6f} asan_edge={:.6f} '
+                                'asan_identity={:.6f} asan_feat={:.6f} '
+                                'asan_feat_obj={:.6f} '
+                                'asan_feat_bg={:.6f} '
+                                'weighted_feat={:.6f} alpha_mean={:.6f} '
+                                'object_fraction={:.6f} '
+                                'valid_object_images={} total_gt_boxes={}'
+                                .format(
+                                    global_step, _as['degradation'],
+                                    float(_as['loss_total'].detach().item()),
+                                    float(_as['loss_rec'].detach().item()),
+                                    float(_as['loss_ssim'].detach().item()),
+                                    float(_as['loss_edge'].detach().item()),
+                                    float(_as['loss_identity'].detach().item()),
+                                    float(_as['loss_feat'].detach().item()),
+                                    float(
+                                        _as['loss_feat_obj'].detach().item()
+                                    ),
+                                    float(
+                                        _as['loss_feat_bg'].detach().item()
+                                    ),
+                                    float(
+                                        _as['weighted_feat'].detach().item()
+                                    ),
+                                    float(_as['alpha_mean'].detach().item()),
+                                    float(
+                                        _as['object_fraction'].detach().item()
+                                    ),
+                                    int(_as['valid_object_images']),
+                                    int(_as['total_gt_boxes']),
+                                )
+                            )
+                        elif _asan_a1_active:
                             print(
                                 '[ASAN A1 TRAIN] step={} degradation={} '
                                 'asan_total={:.6f} asan_rec={:.6f} '
@@ -3419,7 +3534,22 @@ def main(det_cfg, args):
             'SNORM_ASAN_FEATURE_CONSISTENCY must be 0 or 1'
         )
     _asan_feature_consistency = _asan_feature_raw == '1'
+    _asan_object_raw = os.environ.get(
+        'SNORM_ASAN_OBJECT_AWARE_FEAT', '0'
+    ).strip()
+    if _asan_object_raw not in ('0', '1'):
+        raise ValueError(
+            'SNORM_ASAN_OBJECT_AWARE_FEAT must be 0 or 1'
+        )
+    _asan_object_aware_feat = _asan_object_raw == '1'
+    if _asan_object_aware_feat and not _asan_feature_consistency:
+        raise RuntimeError(
+            'SNORM_ASAN_OBJECT_AWARE_FEAT requires '
+            'SNORM_ASAN_FEATURE_CONSISTENCY=1'
+        )
     _asan_lambda_feat = 0.05
+    _asan_object_weight = 1.0
+    _asan_background_weight = 0.1
     if _asan_feature_consistency:
         _asan_lambda_feat = float(os.environ.get(
             'SNORM_ASAN_LAMBDA_FEAT', '0.05'
@@ -3441,20 +3571,52 @@ def main(det_cfg, args):
             raise ValueError(
                 'SNORM_ASAN_LAMBDA_FEAT must be finite and positive'
             )
-        print(
-            'ASAN A1 Detector-aware Feature Consistency active'
-        )
-        print('[ASAN A1] source_only=True')
-        print('[ASAN A1] degradation=no_adverse_prior')
-        print('[ASAN A1] haze_prior=False')
-        print('[ASAN A1] lowlight_prior=False')
-        print('[ASAN A1] feature_stage=backbone3')
-        print('[ASAN A1] lambda_feat={:.8g}'.format(
-            _asan_lambda_feat
-        ))
-        print('[ASAN A1] detector frozen=True')
-        print('[ASAN A1] AHDR frozen=True')
-        print('[ASAN A1] target_loader=None')
+        if _asan_object_aware_feat:
+            _asan_object_weight = float(os.environ.get(
+                'SNORM_ASAN_OBJECT_WEIGHT', '1.0'
+            ))
+            _asan_background_weight = float(os.environ.get(
+                'SNORM_ASAN_BACKGROUND_WEIGHT', '0.1'
+            ))
+            if (not math.isfinite(_asan_object_weight)
+                    or not math.isfinite(_asan_background_weight)
+                    or abs(_asan_lambda_feat - 0.05) > 1e-12
+                    or abs(_asan_object_weight - 1.0) > 1e-12
+                    or abs(_asan_background_weight - 0.1) > 1e-12):
+                raise RuntimeError(
+                    'ASAN A2 first run requires lambda_feat=0.05, '
+                    'object_weight=1.0, background_weight=0.1'
+                )
+            print(
+                'ASAN A2 Object-aware Feature Consistency active'
+            )
+            print('[ASAN A2] source_only=True')
+            print('[ASAN A2] degradation=no_adverse_prior')
+            print('[ASAN A2] haze_prior=False')
+            print('[ASAN A2] lowlight_prior=False')
+            print('[ASAN A2] feature_stage=backbone3')
+            print('[ASAN A2] feature_normalization=channel_rms')
+            print('[ASAN A2] object_weight=1.0')
+            print('[ASAN A2] background_weight=0.1')
+            print('[ASAN A2] lambda_feat=0.05')
+            print('[ASAN A2] detector frozen=True')
+            print('[ASAN A2] AHDR frozen=True')
+            print('[ASAN A2] target_loader=None')
+        else:
+            print(
+                'ASAN A1 Detector-aware Feature Consistency active'
+            )
+            print('[ASAN A1] source_only=True')
+            print('[ASAN A1] degradation=no_adverse_prior')
+            print('[ASAN A1] haze_prior=False')
+            print('[ASAN A1] lowlight_prior=False')
+            print('[ASAN A1] feature_stage=backbone3')
+            print('[ASAN A1] lambda_feat={:.8g}'.format(
+                _asan_lambda_feat
+            ))
+            print('[ASAN A1] detector frozen=True')
+            print('[ASAN A1] AHDR frozen=True')
+            print('[ASAN A1] target_loader=None')
     if _asan_a0 or _input_normalizer == 'asan':
         _asan_debug_sync = os.environ.get(
             'SNORM_ASAN_DEBUG_SYNC', '0'
@@ -4371,21 +4533,29 @@ def main(det_cfg, args):
             _asan_prior_work_dir = os.path.abspath(
                 './debug/city_2_foggy/'
                 + (
-                    'ASAN_A1_NoAdversePrior_FeatCons_sourceonly_ddp3'
-                    if _asan_feature_consistency
+                    'ASAN_A2_ObjectAwareFeat_sourceonly_ddp3'
+                    if _asan_object_aware_feat
                     else (
-                        'ASAN_A0_NoAdversePrior_sourceonly_ddp3'
-                        if _asan_no_adverse_prior
-                        else 'ASAN_A0_NoLowLight_sourceonly_ddp3'
+                        'ASAN_A1_NoAdversePrior_FeatCons_sourceonly_ddp3'
+                        if _asan_feature_consistency
+                        else (
+                            'ASAN_A0_NoAdversePrior_sourceonly_ddp3'
+                            if _asan_no_adverse_prior
+                            else 'ASAN_A0_NoLowLight_sourceonly_ddp3'
+                        )
                     )
                 )
             )
             _asan_prior_label = (
-                'A1-NoAdversePrior-FeatCons'
-                if _asan_feature_consistency
+                'A2-ObjectAwareFeat'
+                if _asan_object_aware_feat
                 else (
-                    'NoAdversePrior'
-                    if _asan_no_adverse_prior else 'NoLowLight'
+                    'A1-NoAdversePrior-FeatCons'
+                    if _asan_feature_consistency
+                    else (
+                        'NoAdversePrior'
+                        if _asan_no_adverse_prior else 'NoLowLight'
+                    )
                 )
             )
             if os.path.abspath(work_dir) != _asan_prior_work_dir:
@@ -4802,7 +4972,11 @@ def main(det_cfg, args):
                   ))
                   print('[ASAN A0] ASAN trainable parameters:', _asan_count)
                   if _asan_feature_consistency:
-                      print('[ASAN A1] ASAN trainable params=1713')
+                      print(
+                          '[ASAN {}] ASAN trainable params=1713'.format(
+                              'A2' if _asan_object_aware_feat else 'A1'
+                          )
+                      )
                   print('[ASAN A0] total model parameters:', _total_count)
                   print(
                       '[ASAN A0] degradation mode:',

@@ -49,6 +49,128 @@ from detection.modeling.unet.gen_loss import ImageGenerationLoss, Discriminator,
 from torch.autograd import Variable
 
 
+def _asan_build_object_feature_masks(
+        feature, input_images, img_metas, targets):
+    batch_size = int(feature.size(0))
+    feature_h = int(feature.size(-2))
+    feature_w = int(feature.size(-1))
+    input_h = int(input_images.size(-2))
+    input_w = int(input_images.size(-1))
+    if (len(img_metas) != batch_size
+            or len(targets) != batch_size):
+        raise RuntimeError(
+            'ASAN A2 batch metadata/target size mismatch'
+        )
+    if input_h <= 0 or input_w <= 0:
+        raise RuntimeError('ASAN A2 received an empty input tensor')
+
+    object_mask = feature.new_zeros(
+        (batch_size, feature_h, feature_w)
+    )
+    valid_mask = feature.new_zeros(
+        (batch_size, feature_h, feature_w)
+    )
+    scale_x = float(feature_w) / float(input_w)
+    scale_y = float(feature_h) / float(input_h)
+    valid_object_images = 0
+    total_gt_boxes = 0
+
+    with torch.no_grad():
+        for batch_index in range(batch_size):
+            img_shape = img_metas[batch_index].get('img_shape')
+            if img_shape is None or len(img_shape) < 2:
+                raise RuntimeError(
+                    'ASAN A2 requires img_meta["img_shape"]'
+                )
+            # The transform stores img_shape as (resized_width,
+            # resized_height); the collator pads only the batch tensor.
+            valid_w = int(img_shape[0])
+            valid_h = int(img_shape[1])
+            if (valid_w <= 0 or valid_h <= 0
+                    or valid_w > input_w or valid_h > input_h):
+                raise RuntimeError(
+                    'ASAN A2 invalid resized image shape %s for '
+                    'padded input (%d, %d)'
+                    % (img_shape, input_w, input_h)
+                )
+            valid_feature_w = min(
+                feature_w,
+                max(1, int(math.ceil(valid_w * scale_x))),
+            )
+            valid_feature_h = min(
+                feature_h,
+                max(1, int(math.ceil(valid_h * scale_y))),
+            )
+            valid_mask[
+                batch_index, :valid_feature_h, :valid_feature_w
+            ] = 1.0
+
+            boxes = targets[batch_index].get('boxes')
+            if boxes is None or int(boxes.numel()) == 0:
+                continue
+            boxes = boxes.detach()
+            if boxes.dim() != 2 or int(boxes.size(1)) != 4:
+                raise RuntimeError(
+                    'ASAN A2 GT boxes must have shape [N, 4]'
+                )
+            image_has_object = False
+            for box in boxes:
+                values = [
+                    float(value.item()) for value in box
+                ]
+                if not all(math.isfinite(value) for value in values):
+                    continue
+                x1, y1, x2, y2 = values
+                x1 = min(max(x1, 0.0), float(valid_w))
+                x2 = min(max(x2, 0.0), float(valid_w))
+                y1 = min(max(y1, 0.0), float(valid_h))
+                y2 = min(max(y2, 0.0), float(valid_h))
+                if x2 <= x1 or y2 <= y1:
+                    continue
+
+                feature_x1 = min(
+                    valid_feature_w - 1,
+                    max(0, int(math.floor(x1 * scale_x))),
+                )
+                feature_y1 = min(
+                    valid_feature_h - 1,
+                    max(0, int(math.floor(y1 * scale_y))),
+                )
+                feature_x2 = min(
+                    valid_feature_w,
+                    max(
+                        feature_x1 + 1,
+                        int(math.ceil(x2 * scale_x)),
+                    ),
+                )
+                feature_y2 = min(
+                    valid_feature_h,
+                    max(
+                        feature_y1 + 1,
+                        int(math.ceil(y2 * scale_y)),
+                    ),
+                )
+                object_mask[
+                    batch_index,
+                    feature_y1:feature_y2,
+                    feature_x1:feature_x2,
+                ] = 1.0
+                total_gt_boxes += 1
+                image_has_object = True
+            if image_has_object:
+                valid_object_images += 1
+
+    object_mask.mul_(valid_mask)
+    background_mask = valid_mask * (1.0 - object_mask)
+    return {
+        'object_mask': object_mask,
+        'valid_mask': valid_mask,
+        'background_mask': background_mask,
+        'valid_object_images': valid_object_images,
+        'total_gt_boxes': total_gt_boxes,
+    }
+
+
 class FasterRCNN(nn.Module):
     def __init__(self, cfg):
         super(FasterRCNN, self).__init__()
@@ -222,9 +344,99 @@ class FasterRCNN(nn.Module):
                     _restored_feature = _channel_rms_normalize(
                         _restored_feature
                     )
-                    _loss_feat = F.l1_loss(
-                        _restored_feature, _clean_feature
+                    _object_aware_feature = (
+                        os.environ.get(
+                            'SNORM_ASAN_OBJECT_AWARE_FEAT', '0'
+                        ) == '1'
                     )
+                    if _object_aware_feature:
+                        _masks = _asan_build_object_feature_masks(
+                            _restored_feature, _restored_input,
+                            img_metas, targets_,
+                        )
+                        _object_mask = _masks['object_mask']
+                        _valid_mask = _masks['valid_mask']
+                        _background_mask = _masks['background_mask']
+                        if (not bool(
+                                torch.isfinite(_object_mask).all().item())
+                                or not bool(
+                                    torch.isfinite(_valid_mask).all().item())):
+                            raise RuntimeError(
+                                'ASAN A2 produced non-finite masks'
+                            )
+                        if bool((_object_mask > _valid_mask).any().item()):
+                            raise RuntimeError(
+                                'ASAN A2 object mask exceeds valid image mask'
+                            )
+                        _object_sum = _object_mask.sum()
+                        _valid_sum = _valid_mask.sum()
+                        _background_sum = _background_mask.sum()
+                        if float(_valid_sum.item()) <= 0.0:
+                            raise RuntimeError(
+                                'ASAN A2 valid mask is empty'
+                            )
+                        if (_masks['total_gt_boxes'] > 0
+                                and float(_object_sum.item()) <= 0.0):
+                            raise RuntimeError(
+                                'ASAN A2 GT boxes mapped to an empty '
+                                'object mask'
+                            )
+                        _feature_difference = (
+                            _restored_feature - _clean_feature
+                        ).abs().mean(dim=1)
+                        _mask_eps = 1e-6
+                        _loss_feat_obj = (
+                            (_feature_difference * _object_mask).sum()
+                            / (_object_sum + _mask_eps)
+                        )
+                        _loss_feat_bg = (
+                            (_feature_difference * _background_mask).sum()
+                            / (_background_sum + _mask_eps)
+                        )
+                        _object_weight = float(os.environ.get(
+                            'SNORM_ASAN_OBJECT_WEIGHT', '1.0'
+                        ))
+                        _background_weight = float(os.environ.get(
+                            'SNORM_ASAN_BACKGROUND_WEIGHT', '0.1'
+                        ))
+                        _loss_feat = (
+                            _object_weight * _loss_feat_obj
+                            + _background_weight * _loss_feat_bg
+                        )
+                        _object_fraction = _object_sum / (
+                            _valid_sum + _mask_eps
+                        )
+                        if (not bool(
+                                torch.isfinite(_loss_feat_obj).item())
+                                or not bool(
+                                    torch.isfinite(_loss_feat_bg).item())
+                                or not bool(
+                                    torch.isfinite(_loss_feat).item())
+                                or not bool(
+                                    torch.isfinite(_object_fraction).item())):
+                            raise RuntimeError(
+                                'ASAN A2 produced non-finite feature '
+                                'statistics'
+                            )
+                        asan_stats['loss_feat_obj'] = _loss_feat_obj
+                        asan_stats['loss_feat_bg'] = _loss_feat_bg
+                        asan_stats['object_fraction'] = _object_fraction
+                        asan_stats['valid_object_images'] = int(
+                            _masks['valid_object_images']
+                        )
+                        asan_stats['total_gt_boxes'] = int(
+                            _masks['total_gt_boxes']
+                        )
+                        asan_stats['object_mask_sum'] = (
+                            _object_sum.detach()
+                        )
+                        asan_stats['valid_mask_sum'] = _valid_sum.detach()
+                        asan_stats['mask_audit_passed'] = True
+                    else:
+                        # Preserve the A1 global feature loss exactly.
+                        _loss_feat = F.l1_loss(
+                            _restored_feature, _clean_feature
+                        )
                     _lambda_feat = float(os.environ.get(
                         'SNORM_ASAN_LAMBDA_FEAT', '0.05'
                     ))
