@@ -1,6 +1,4 @@
 import os
-from functools import partial
-
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -272,6 +270,38 @@ class CrossAttentionFusion(nn.Module):
 
         return fused
 
+    def _a3_context_weights(self, f0, f1):
+        # Exact stages 1-4 from forward(), exposed only as an A3
+        # checkpoint boundary.
+        x_0 = self.shared(f0)
+        x_1 = self.shared(f1)
+
+        x_0_1 = self.ctx1(x_0)
+        x_0_2 = self.ctx2(x_0_1)
+        x_0_2 = F.interpolate(
+            x_0_2, size=(x_0_1.size(-2), x_0_1.size(-1)),
+            mode='bilinear', align_corners=False,
+        )
+        x_0_m = torch.cat([x_0_1, x_0_2], dim=1)
+        x_0_f = self.fusion(x_0_m)
+
+        x_1_1 = self.ctx1(x_1)
+        x_1_2 = self.ctx2(x_1_1)
+        x_1_2 = F.interpolate(
+            x_1_2, size=(x_1_1.size(-2), x_1_1.size(-1)),
+            mode='bilinear', align_corners=False,
+        )
+        x_1_m = torch.cat([x_1_1, x_1_2], dim=1)
+        x_1_f = self.fusion(x_1_m)
+
+        x_m = torch.cat([x_0_f, x_1_f], dim=1)
+        att_raw = self.fusion_f(x_m)
+        att_w = F.softmax(att_raw, dim=1)
+        w0 = box_blur(att_w[:, 0:1], 3)
+        w1 = box_blur(att_w[:, 1:2], 3)
+        denom = (w0 + w1).clamp_min(self.weight_min)
+        return w0 / denom, w1 / denom
+
     def forward(self, f0, f1):
         # 1. 特征预处理
         x_0 = self.shared(f0)
@@ -398,11 +428,6 @@ class AHDR(nn.Module):
 
         self.decoder = Decoder(base_ch)
 
-    def _attention_fusion_stage(self, index, f0_input, f1_input):
-        f0 = self.local_attn[index](f0_input)
-        f1 = self.local_attn[index](f1_input)
-        return self.cross_attn[index](f0, f1)
-
     def _decoder_stage(self, *flat_features):
         # Decoder.forward expects one list argument. The checkpoint keeps
         # flattened Tensor inputs for save_for_backward, then restores the
@@ -436,15 +461,45 @@ class AHDR(nn.Module):
             f0_scales = self.encoder(x0)
             f1_scales = self.encoder(x1)
 
+        if (a3_checkpoint
+                and not getattr(self, '_a3_fusion_boundaries_logged', False)
+                and int(os.environ.get('LOCAL_RANK', '0')) == 0):
+            print(
+                '[A3 CHECKPOINT STAGES] local_attn_x0/x1, '
+                'cross_context, multiband_fusion, fusion_extractor '
+                'for scales=1,2,3',
+                flush=True,
+            )
+            self._a3_fusion_boundaries_logged = True
         fused_feats = []
         attn = []
         for i in range(3):
             if a3_checkpoint:
-                stage = partial(self._attention_fusion_stage, i)
-                fused, w_ = _A3FrozenMultiTensorStage.apply(
-                    'attention_fusion_scale{}'.format(i + 1),
-                    step_index, stage, f0_scales[i], f1_scales[i],
+                scale = i + 1
+                f0 = _A3FrozenMultiTensorStage.apply(
+                    'local_attn_x0_scale{}'.format(scale),
+                    step_index, self.local_attn[i], f0_scales[i],
                 )
+                f1 = _A3FrozenMultiTensorStage.apply(
+                    'local_attn_x1_scale{}'.format(scale),
+                    step_index, self.local_attn[i], f1_scales[i],
+                )
+                w0, w1 = _A3FrozenMultiTensorStage.apply(
+                    'cross_context_scale{}'.format(scale),
+                    step_index, self.cross_attn[i]._a3_context_weights,
+                    f0, f1,
+                )
+                x_fused = _A3FrozenMultiTensorStage.apply(
+                    'multiband_fusion_scale{}'.format(scale),
+                    step_index, self.cross_attn[i]._multiband_fusion,
+                    f0, f1, w0, w1,
+                )
+                fused = _A3FrozenMultiTensorStage.apply(
+                    'fusion_extractor_scale{}'.format(scale),
+                    step_index, self.cross_attn[i].extractor,
+                    x_fused,
+                )
+                w_ = torch.cat([w0, w1], dim=1)
             else:
                 f0 = self.local_attn[i](f0_scales[i])
                 f1 = self.local_attn[i](f1_scales[i])
