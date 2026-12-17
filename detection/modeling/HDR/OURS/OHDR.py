@@ -403,6 +403,12 @@ class AHDR(nn.Module):
         f1 = self.local_attn[index](f1_input)
         return self.cross_attn[index](f0, f1)
 
+    def _decoder_stage(self, *flat_features):
+        # Decoder.forward expects one list argument. The checkpoint keeps
+        # flattened Tensor inputs for save_for_backward, then restores the
+        # exact original call structure in both forward and recompute.
+        return self.decoder(list(flat_features))
+
     def forward(self, x0, x1=None, x2=None):
         if x1 is None:
             x1 = torch.clamp(x0 + 0.25 * torch.tanh(self.input_branch(x0)), -1.0, 1.0)
@@ -448,8 +454,18 @@ class AHDR(nn.Module):
             fused_feats.append(fused)
 
         if a3_checkpoint:
+            if (not getattr(
+                    self, '_a3_decoder_structure_logged', False)
+                    and int(os.environ.get('LOCAL_RANK', '0')) == 0):
+                print(
+                    '[A3 CHECKPOINT STAGE] stage=decoder '
+                    'flat_inputs=3 call_structure=single_list',
+                    flush=True,
+                )
+                self._a3_decoder_structure_logged = True
             out = _A3FrozenMultiTensorStage.apply(
-                'decoder', step_index, self.decoder, *fused_feats
+                'decoder', step_index, self._decoder_stage,
+                *fused_feats
             )
         else:
             out = self.decoder(fused_feats)
