@@ -21,6 +21,33 @@ import copy
 import csv
 from contextlib import contextmanager
 
+class _A3FrozenStageRecompute(torch.autograd.Function):
+    """Checkpoint a frozen Tensor-to-Tensor stage for legacy PyTorch."""
+
+    @staticmethod
+    def forward(ctx, tensor, module):
+        ctx.module = module
+        ctx.save_for_backward(tensor)
+        with torch.no_grad():
+            return module(tensor)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        saved, = ctx.saved_tensors
+        if not ctx.needs_input_grad[0]:
+            return None, None
+        with torch.enable_grad():
+            recompute_input = saved.detach().requires_grad_(True)
+            recompute_output = ctx.module(recompute_input)
+            grad_input, = torch.autograd.grad(
+                recompute_output, (recompute_input,), grad_output,
+                retain_graph=False, create_graph=False,
+                allow_unused=True,
+            )
+        return grad_input, None
+
+
+
 #from detection.modeling.contrastive.GraphContrast import GraphContrastive
 from detection.modeling.discriminator.InDiscriminator import InstanceDiscriminator
 #from gan.I2IPool_1115 import I2ITienhance
@@ -446,10 +473,23 @@ class ModuleSet(nn.Module):
         return x
     
     def back_norm_w_snorm(self, x):
-        x = self.backbone_0(x)
-        x = self.backbone_1(x)
-        x = self.backbone_2(x)
-        x = self.backbone_3(x)
+        _a3_checkpoint = (
+            os.environ.get(
+                'SNORM_ASAN_AHDR_DET_SUPERVISION', '0') == '1'
+            and os.environ.get(
+                'SNORM_ASAN_A3_GRAD_CHECKPOINT', '0') == '1'
+            and self.training
+        )
+        if _a3_checkpoint:
+            x = _A3FrozenStageRecompute.apply(x, self.backbone_0)
+            x = _A3FrozenStageRecompute.apply(x, self.backbone_1)
+            x = _A3FrozenStageRecompute.apply(x, self.backbone_2)
+            x = _A3FrozenStageRecompute.apply(x, self.backbone_3)
+        else:
+            x = self.backbone_0(x)
+            x = self.backbone_1(x)
+            x = self.backbone_2(x)
+            x = self.backbone_3(x)
 
         #x = self.backbone_2n(x)
         return x
@@ -2045,7 +2085,7 @@ class ModuleSet(nn.Module):
             
         return outputs
     
-    def dist_prog(self, x, targets, stride=8, use_dbiase=False, domain='source', use_moe=False, use_moe_fusion=False, moe_mode=0, moe_mark=0, force_eval_render=False, d1_det_checkpoint=False, cdfkd_joint_checkpoint=False, pre_normalized_input=False):
+    def dist_prog(self, x, targets, stride=8, use_dbiase=False, domain='source', use_moe=False, use_moe_fusion=False, moe_mode=0, moe_mark=0, force_eval_render=False, d1_det_checkpoint=False, cdfkd_joint_checkpoint=False, pre_normalized_input=False, a3_grad_checkpoint=False):
         if self.cfg.MODEL.MODE.PJOTYPE == 'BN':
             _empty = {
                 'feature_dict': [],
@@ -2077,6 +2117,7 @@ class ModuleSet(nn.Module):
                 d1_det_checkpoint=d1_det_checkpoint,
                 cdfkd_joint_checkpoint=cdfkd_joint_checkpoint,
                 pre_normalized_input=pre_normalized_input,
+                a3_grad_checkpoint=a3_grad_checkpoint,
             )
             if self.detection_benefit_enabled:
                 required = ('selective_base', 'selective_legacy')

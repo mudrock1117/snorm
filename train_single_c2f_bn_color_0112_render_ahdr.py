@@ -838,6 +838,19 @@ a3_controller=None):
                                 and total_as.is_cuda):
                             torch.cuda.synchronize()
                     total_as.backward()
+                    if (_asan_a3_active
+                            and _as.get('a3_memory_log_first', False)
+                            and dist_utils.is_main_process()
+                            and torch.cuda.is_available()):
+                        print(
+                            '[ASAN A3 MEMORY] after_backward allocated={} '
+                            'reserved={} max_allocated={}'.format(
+                                int(torch.cuda.memory_allocated()),
+                                int(torch.cuda.memory_reserved()),
+                                int(torch.cuda.max_memory_allocated()),
+                            ),
+                            flush=True,
+                        )
                     if _asan_debug_first_iteration:
                         print('[ASAN DEBUG] 17 backward complete', flush=True)
                         if (os.environ.get(
@@ -2366,6 +2379,20 @@ a3_controller=None):
 
         if _asan_debug_first_iteration:
             print('[ASAN DEBUG] 22 iteration tail reached', flush=True)
+        _asan_fixed_steps = int(os.environ.get(
+            'SNORM_ASAN_MAX_TRAIN_STEPS', '0'
+        ))
+        if (os.environ.get(
+                'SNORM_ASAN_AHDR_DET_SUPERVISION', '0') == '1'
+                and _asan_fixed_steps > 0
+                and global_step >= _asan_fixed_steps):
+            print(
+                '[ASAN A3] reached fixed source-only optimizer updates={}'
+                .format(_asan_fixed_steps),
+                flush=True,
+            )
+            global_end = True
+            break
 
     if det_cfg.MODEL.MODE.TRAIN_PROCESS == 'S1' and det_cfg.MODEL.MODE.UPDATE_TEACHER_MARK and epoch >= 0:
         if hasattr(model_det, 'module'):
@@ -3755,6 +3782,28 @@ def main(det_cfg, args):
     _asan_lambda_det = float(os.environ.get(
         'SNORM_ASAN_LAMBDA_DET', '0.05'
     ))
+    _asan_a3_checkpoint_raw = os.environ.get(
+        'SNORM_ASAN_A3_GRAD_CHECKPOINT', '0'
+    ).strip()
+    if _asan_a3_checkpoint_raw not in ('0', '1'):
+        raise ValueError(
+            'SNORM_ASAN_A3_GRAD_CHECKPOINT must be 0 or 1'
+        )
+    _asan_a3_grad_checkpoint = _asan_a3_checkpoint_raw == '1'
+    _asan_max_train_steps = int(os.environ.get(
+        'SNORM_ASAN_MAX_TRAIN_STEPS', '0'
+    ))
+    if _asan_max_train_steps < 0:
+        raise ValueError('SNORM_ASAN_MAX_TRAIN_STEPS must be >= 0')
+    if (_asan_a3_grad_checkpoint or _asan_max_train_steps > 0) and not _asan_ahdr_det:
+        raise RuntimeError(
+            'A3 checkpoint/max-step controls require '
+            'SNORM_ASAN_AHDR_DET_SUPERVISION=1'
+        )
+    if _asan_max_train_steps not in (0, 6440):
+        raise RuntimeError(
+            'A3 source-only fallback requires exactly 6440 optimizer steps'
+        )
     if _asan_ahdr_det:
         if _asan_feature_consistency or _asan_object_aware_feat:
             raise RuntimeError(
@@ -3803,6 +3852,15 @@ def main(det_cfg, args):
         print('[ASAN A3] ema=0.85')
         print('[ASAN A3] detector trainable params=0')
         print('[ASAN A3] AHDR trainable params=0')
+        if _asan_a3_grad_checkpoint:
+            print('A3 memory-safe gradient checkpointing active')
+            print('[ASAN A3] ahdr_checkpoint=True')
+            print('[ASAN A3] detector_backbone_checkpoint=True')
+        if _asan_max_train_steps > 0:
+            print(
+                '[ASAN A3] fixed source-only optimizer updates={}'
+                .format(_asan_max_train_steps)
+            )
     _asan_lambda_feat = 0.05
     _asan_object_weight = 1.0
     _asan_background_weight = 0.1
@@ -5839,6 +5897,16 @@ def main(det_cfg, args):
         # ASAN_A0 selection is source-only: fixed epoch, never target mAP.
         if os.environ.get('SNORM_EXPERIMENT', 'E0') == 'ASAN_A0':
             save_func('asan_epoch_{:02d}.pth'.format(epoch))
+            _asan_fixed_steps = int(os.environ.get(
+                'SNORM_ASAN_MAX_TRAIN_STEPS', '0'
+            ))
+            if (_asan_ahdr_det and _asan_fixed_steps > 0
+                    and global_step >= _asan_fixed_steps):
+                save_func(
+                    'asan_fixed_step_{:05d}.pth'.format(
+                        _asan_fixed_steps
+                    )
+                )
         elif (epoch > -1
                 and os.environ.get('SNORM_EXPERIMENT', 'E0')
                 not in ('D1', 'CDFKD')):

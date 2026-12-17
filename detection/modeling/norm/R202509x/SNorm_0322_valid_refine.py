@@ -965,9 +965,10 @@ class SNorm(nn.Module):
             stats['_feature_restored_input'] = self.norm_forward(restored)
         return losses, stats
 
-    def forward(self, feats, use_moe=False, use_moe_fusion=False, moe_mode=0, moe_mark=None, targets=None, force_eval_render=False, d1_det_checkpoint=False, cdfkd_joint_checkpoint=False, pre_normalized_input=False):
+    def forward(self, feats, use_moe=False, use_moe_fusion=False, moe_mode=0, moe_mark=None, targets=None, force_eval_render=False, d1_det_checkpoint=False, cdfkd_joint_checkpoint=False, pre_normalized_input=False, a3_grad_checkpoint=False):
         self._d1_det_checkpoint_active = bool(d1_det_checkpoint)
         self._cdfkd_joint_checkpoint_active = bool(cdfkd_joint_checkpoint)
+        self._a3_grad_checkpoint_active = bool(a3_grad_checkpoint)
         ################## segnet ####################
         if self.training and not force_eval_render:
             # global
@@ -2214,6 +2215,14 @@ class SNorm(nn.Module):
             )
             return _CDFKDJointRenderRecompute.apply(
                 x0, x1, x2, self.render_net, *trainable_params
+            )
+
+        if getattr(self, '_a3_grad_checkpoint_active', False):
+            # A3 freezes AHDR parameters but needs gradients for its image
+            # inputs. This legacy-PyTorch recompute Function supports the
+            # outer autograd.grad path audit.
+            return _AdvSPRenderRecompute.apply(
+                x0, x1, x2, self.render_net
             )
 
         if getattr(self, '_d1_det_checkpoint_active', False):

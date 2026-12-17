@@ -306,6 +306,11 @@ class FasterRCNN(nn.Module):
                     ) == '1'
                 )
                 if _asan_ahdr_det:
+                    _a3_grad_checkpoint = (
+                        os.environ.get(
+                            'SNORM_ASAN_A3_GRAD_CHECKPOINT', '0'
+                        ) == '1'
+                    )
                     if _asan_feature_consistency or os.environ.get(
                             'SNORM_ASAN_OBJECT_AWARE_FEAT', '0') == '1':
                         raise RuntimeError(
@@ -351,7 +356,29 @@ class FasterRCNN(nn.Module):
                                     ),
                                 ))
 
-                    # The restored tensor retains the ASAN graph.  Reuse the
+                    _a3_memory_first = (
+                        _a3_grad_checkpoint
+                        and not getattr(
+                            self, '_asan_a3_memory_forward_logged', False
+                        )
+                        and int(os.environ.get('LOCAL_RANK', '0')) == 0
+                    )
+
+                    def _a3_memory(stage):
+                        if _a3_memory_first and torch.cuda.is_available():
+                            print(
+                                '[ASAN A3 MEMORY] {} allocated={} '
+                                'reserved={} max_allocated={}'.format(
+                                    stage,
+                                    int(torch.cuda.memory_allocated()),
+                                    int(torch.cuda.memory_reserved()),
+                                    int(torch.cuda.max_memory_allocated()),
+                                ),
+                                flush=True,
+                            )
+
+                    _a3_memory('after_asan')
+                    # The restored tensor retains the ASAN graph. Reuse the
                     # exact fixed-Step6 SNorm/AHDR implementation, skipping
                     # only a second ASAN normalization of this tensor.
                     _ahdr_output, _ = self.teacher.dist_prog(
@@ -359,10 +386,13 @@ class FasterRCNN(nn.Module):
                         domain='source', moe_mode=7,
                         force_eval_render=True,
                         pre_normalized_input=True,
+                        a3_grad_checkpoint=_a3_grad_checkpoint,
                     )
+                    _a3_memory('after_ahdr')
                     _detector_feature = self.teacher.back_norm_w_snorm(
                         _ahdr_output
                     )
+                    _a3_memory('after_detector_backbone')
                     (_proposals, _rpn_losses, _, _) = self.teacher.rpn_norm(
                         tc_images, _detector_feature, img_metas, targets_
                     )
@@ -397,6 +427,9 @@ class FasterRCNN(nn.Module):
                         'SNORM_ASAN_LAMBDA_DET', '0.05'
                     ))
                     _weighted_det = _lambda_det * _det_loss_raw
+                    _a3_memory('after_detection_loss')
+                    if _a3_memory_first:
+                        self._asan_a3_memory_forward_logged = True
                     if (not bool(torch.isfinite(_det_loss_raw).item())
                             or not bool(
                                 torch.isfinite(_weighted_det).item())):
@@ -423,6 +456,8 @@ class FasterRCNN(nn.Module):
                     asan_stats['det_loss_raw'] = _det_loss_raw
                     asan_stats['weighted_det'] = _weighted_det
                     asan_stats['detector_bn_unchanged'] = _bn_unchanged
+                    asan_stats['a3_memory_log_first'] = _a3_memory_first
+                    asan_stats['a3_grad_checkpoint'] = _a3_grad_checkpoint
                     for _name, _value in _det_components.items():
                         asan_stats[_name] = _value
                 if _asan_feature_consistency:
