@@ -781,84 +781,17 @@ a3_controller=None):
                             )
                         model_det._asan_forward_contract_logged = True
                     _a3_det_to_asan_grad = None
+                    _a3_audit_completed_this_batch = False
+                    _a3_audit_memory_first = False
                     if (_asan_a3_active
                             and not asan_a3_gradient_checked):
                         if target_loader is not None:
                             raise RuntimeError(
                                 '[ASAN A3] target_loader must be None'
                             )
-                        _a3_inner = (
-                            model_det.module
-                            if hasattr(model_det, 'module') else model_det
+                        _a3_audit_memory_first = bool(
+                            _as.get('a3_memory_log_first', False)
                         )
-                        _a3_teacher = _a3_inner.teacher
-                        _a3_asan_parameters = [
-                            parameter for parameter in
-                            _a3_teacher.proj_norm.asan.parameters()
-                            if parameter.requires_grad
-                        ]
-                        _a3_det_grads = torch.autograd.grad(
-                            _as['det_loss_raw'], _a3_asan_parameters,
-                            retain_graph=True, allow_unused=True,
-                        )
-                        _a3_det_grad_squared = None
-                        for _a3_grad in _a3_det_grads:
-                            if _a3_grad is None:
-                                continue
-                            _a3_value = (
-                                _a3_grad.detach().float().pow(2).sum()
-                            )
-                            _a3_det_grad_squared = (
-                                _a3_value if _a3_det_grad_squared is None
-                                else _a3_det_grad_squared + _a3_value
-                            )
-                        _a3_det_to_asan_grad = (
-                            0.0 if _a3_det_grad_squared is None
-                            else float(
-                                _a3_det_grad_squared.sqrt().item()
-                            )
-                        )
-                        if (not math.isfinite(_a3_det_to_asan_grad)
-                                or _a3_det_to_asan_grad <= 0.0):
-                            raise RuntimeError(
-                                '[ASAN A3] detection loss has no gradient '
-                                'path to ASAN'
-                            )
-                        print(
-                            '[ASAN A3 GRADIENT PATH] '
-                            'det_to_asan_grad_norm={:.6e} > 0'.format(
-                                _a3_det_to_asan_grad
-                            ),
-                            flush=True,
-                        )
-                    if _asan_debug_first_iteration:
-                        print('[ASAN DEBUG] 16 backward begin', flush=True)
-                        if (os.environ.get(
-                                'SNORM_ASAN_DEBUG_SYNC', '0') == '1'
-                                and total_as.is_cuda):
-                            torch.cuda.synchronize()
-                    total_as.backward()
-                    if (_asan_a3_active
-                            and _as.get('a3_memory_log_first', False)
-                            and dist_utils.is_main_process()
-                            and torch.cuda.is_available()):
-                        print(
-                            '[ASAN A3 MEMORY] after_backward allocated={} '
-                            'reserved={} max_allocated={}'.format(
-                                int(torch.cuda.memory_allocated()),
-                                int(torch.cuda.memory_reserved()),
-                                int(torch.cuda.max_memory_allocated()),
-                            ),
-                            flush=True,
-                        )
-                    if _asan_debug_first_iteration:
-                        print('[ASAN DEBUG] 17 backward complete', flush=True)
-                        if (os.environ.get(
-                                'SNORM_ASAN_DEBUG_SYNC', '0') == '1'
-                                and total_as.is_cuda):
-                            torch.cuda.synchronize()
-                    if (_asan_a3_active
-                            and not asan_a3_gradient_checked):
                         _a3_inner = (
                             model_det.module
                             if hasattr(model_det, 'module') else model_det
@@ -878,7 +811,8 @@ a3_controller=None):
                         _a3_ahdr_parameters = list(
                             _a3_teacher.proj_norm.render_net.parameters()
                         )
-                        _a3_asan_grad = _parameter_grad_norm(
+                        _as['det_loss_raw'].backward()
+                        _a3_det_to_asan_grad = _parameter_grad_norm(
                             _a3_asan_parameters
                         )
                         _a3_detector_grad = _parameter_grad_norm(
@@ -887,10 +821,24 @@ a3_controller=None):
                         _a3_ahdr_grad = _parameter_grad_norm(
                             _a3_ahdr_parameters
                         )
-                        if _a3_asan_grad <= 0.0:
+                        if (_a3_audit_memory_first
+                                and dist_utils.is_main_process()
+                                and torch.cuda.is_available()):
+                            print(
+                                '[ASAN A3 MEMORY] '
+                                'after_det_audit_backward allocated={} '
+                                'reserved={} max_allocated={}'.format(
+                                    int(torch.cuda.memory_allocated()),
+                                    int(torch.cuda.memory_reserved()),
+                                    int(torch.cuda.max_memory_allocated()),
+                                ),
+                                flush=True,
+                            )
+                        if (not math.isfinite(_a3_det_to_asan_grad)
+                                or _a3_det_to_asan_grad <= 0.0):
                             raise RuntimeError(
-                                '[ASAN A3] total loss produced no ASAN '
-                                'gradient'
+                                '[ASAN A3] detection loss has no gradient '
+                                'path to ASAN'
                             )
                         for _a3_name, _a3_parameters, _a3_grad_norm in (
                                 ('detector', _a3_detector_parameters,
@@ -911,10 +859,12 @@ a3_controller=None):
                                         _a3_name, _a3_grad_norm
                                     )
                                 )
-                        if len(_a3_asan_parameters) == 0 or sum(
-                                parameter.numel()
-                                for parameter in _a3_asan_parameters
-                        ) != 1713:
+                        _a3_trainable_count = sum(
+                            parameter.numel()
+                            for parameter in _a3_asan_parameters
+                            if parameter.requires_grad
+                        )
+                        if _a3_trainable_count != 1713:
                             raise RuntimeError(
                                 '[ASAN A3] ASAN trainable parameter count '
                                 'must be 1713'
@@ -924,16 +874,111 @@ a3_controller=None):
                                 '[ASAN A3] frozen BN state audit failed'
                             )
                         print(
-                            '[ASAN A3 GRADIENT AUDIT] '
-                            'asan={:.6e} det_to_asan={:.6e} '
-                            'detector={:.6e} ahdr={:.6e} bn_unchanged=True'
-                            .format(
-                                _a3_asan_grad, _a3_det_to_asan_grad,
-                                _a3_detector_grad, _a3_ahdr_grad,
+                            '[ASAN A3 DET-GRAD AUDIT]\n'
+                            'det_to_asan_grad_norm={:.6e}\n'
+                            'asan_trainable_params={}\n'
+                            'detector_param_grad={:.6e}\n'
+                            'ahdr_param_grad={:.6e}\n'
+                            'bn_state_unchanged=True\n'
+                            'target_loader=None\n'
+                            'PASS'.format(
+                                _a3_det_to_asan_grad,
+                                _a3_trainable_count,
+                                _a3_detector_grad,
+                                _a3_ahdr_grad,
+                            ),
+                            flush=True,
+                        )
+                        for optimizer in optimizers:
+                            optimizer.zero_grad()
+                        del total_as, loss_dict_as, outputs_as, _as
+                        if (_a3_audit_memory_first
+                                and dist_utils.is_main_process()
+                                and torch.cuda.is_available()):
+                            print(
+                                '[ASAN A3 MEMORY] '
+                                'after_det_audit_release allocated={} '
+                                'reserved={} max_allocated={}'.format(
+                                    int(torch.cuda.memory_allocated()),
+                                    int(torch.cuda.memory_reserved()),
+                                    int(torch.cuda.max_memory_allocated()),
+                                ),
+                                flush=True,
+                            )
+                        loss_dict_as, outputs_as = model_det(
+                            images, img_metas, s_targets,
+                            mode_training=18, step_iter=global_step,
+                            is_update=False,
+                        )
+                        if (set(loss_dict_as.keys()) != {'asan_total'}
+                                or outputs_as is None
+                                or 'asan_a0' not in outputs_as):
+                            raise RuntimeError(
+                                '[ASAN A3] fresh training forward contract '
+                                'violation'
+                            )
+                        _as = outputs_as['asan_a0']
+                        total_as = loss_dict_as['asan_total']
+                        if (not total_as.requires_grad
+                                or not bool(torch.isfinite(total_as).item())):
+                            raise RuntimeError(
+                                '[ASAN A3] fresh total loss is invalid'
+                            )
+                        print(
+                            '[ASAN A3] fresh forward resampled degradation={} '
+                            'for the formal optimizer update; audit forward '
+                            'does not count as training'.format(
+                                _as['degradation']
                             ),
                             flush=True,
                         )
                         asan_a3_gradient_checked = True
+                        _a3_audit_completed_this_batch = True
+                    if _asan_debug_first_iteration:
+                        print('[ASAN DEBUG] 16 backward begin', flush=True)
+                        if (os.environ.get(
+                                'SNORM_ASAN_DEBUG_SYNC', '0') == '1'
+                                and total_as.is_cuda):
+                            torch.cuda.synchronize()
+                    total_as.backward()
+                    if (_asan_a3_active
+                            and (_a3_audit_memory_first or _as.get(
+                                'a3_memory_log_first', False))
+                            and dist_utils.is_main_process()
+                            and torch.cuda.is_available()):
+                        print(
+                            '[ASAN A3 MEMORY] after_backward allocated={} '
+                            'reserved={} max_allocated={}'.format(
+                                int(torch.cuda.memory_allocated()),
+                                int(torch.cuda.memory_reserved()),
+                                int(torch.cuda.max_memory_allocated()),
+                            ),
+                            flush=True,
+                        )
+                    if _asan_debug_first_iteration:
+                        print('[ASAN DEBUG] 17 backward complete', flush=True)
+                        if (os.environ.get(
+                                'SNORM_ASAN_DEBUG_SYNC', '0') == '1'
+                                and total_as.is_cuda):
+                            torch.cuda.synchronize()
+                    if (_asan_a3_active
+                            and _a3_audit_completed_this_batch):
+                        _a3_total_grad = _parameter_grad_norm(
+                            _a3_asan_parameters
+                        )
+                        if (not math.isfinite(_a3_total_grad)
+                                or _a3_total_grad <= 0.0):
+                            raise RuntimeError(
+                                '[ASAN A3] fresh total loss produced no '
+                                'ASAN gradient'
+                            )
+                        print(
+                            '[ASAN A3 TOTAL-GRAD AUDIT] '
+                            'asan_total_grad_norm={:.6e} > 0'.format(
+                                _a3_total_grad
+                            ),
+                            flush=True,
+                        )
                     if (_asan_a1_active
                             and not asan_a1_gradient_checked):
                         if _asan_a2_active:
