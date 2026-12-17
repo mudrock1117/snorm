@@ -44,6 +44,7 @@ class _A3FrozenStageRecompute(torch.autograd.Function):
                 retain_graph=False, create_graph=False,
                 allow_unused=True,
             )
+        del recompute_output, recompute_input
         return grad_input, None
 
 

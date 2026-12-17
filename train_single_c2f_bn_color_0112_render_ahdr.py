@@ -811,6 +811,12 @@ a3_controller=None):
                         _a3_ahdr_parameters = list(
                             _a3_teacher.proj_norm.render_net.parameters()
                         )
+                        if os.environ.get(
+                                'SNORM_ASAN_A3_RECOMPUTE_DEBUG', '0'
+                        ) == '1':
+                            os.environ[
+                                '_SNORM_ASAN_A3_RECOMPUTE_TRACE_ACTIVE'
+                            ] = '1'
                         _as['det_loss_raw'].backward()
                         _a3_det_to_asan_grad = _parameter_grad_norm(
                             _a3_asan_parameters
@@ -941,6 +947,10 @@ a3_controller=None):
                                 and total_as.is_cuda):
                             torch.cuda.synchronize()
                     total_as.backward()
+                    if _a3_audit_completed_this_batch:
+                        os.environ.pop(
+                            '_SNORM_ASAN_A3_RECOMPUTE_TRACE_ACTIVE', None
+                        )
                     if (_asan_a3_active
                             and (_a3_audit_memory_first or _as.get(
                                 'a3_memory_log_first', False))
@@ -3835,6 +3845,19 @@ def main(det_cfg, args):
             'SNORM_ASAN_A3_GRAD_CHECKPOINT must be 0 or 1'
         )
     _asan_a3_grad_checkpoint = _asan_a3_checkpoint_raw == '1'
+    _asan_a3_recompute_debug = os.environ.get(
+        'SNORM_ASAN_A3_RECOMPUTE_DEBUG', '0'
+    ).strip()
+    if _asan_a3_recompute_debug not in ('0', '1'):
+        raise ValueError(
+            'SNORM_ASAN_A3_RECOMPUTE_DEBUG must be 0 or 1'
+        )
+    if (_asan_a3_recompute_debug == '1'
+            and not _asan_a3_grad_checkpoint):
+        raise RuntimeError(
+            'A3 recompute debug requires gradient checkpointing'
+        )
+    os.environ.pop('_SNORM_ASAN_A3_RECOMPUTE_TRACE_ACTIVE', None)
     _asan_max_train_steps = int(os.environ.get(
         'SNORM_ASAN_MAX_TRAIN_STEPS', '0'
     ))
@@ -3901,6 +3924,10 @@ def main(det_cfg, args):
             print('A3 memory-safe gradient checkpointing active')
             print('[ASAN A3] ahdr_checkpoint=True')
             print('[ASAN A3] detector_backbone_checkpoint=True')
+            print(
+                '[ASAN A3] recompute_memory_debug={}'
+                .format(_asan_a3_recompute_debug == '1')
+            )
         if _asan_max_train_steps > 0:
             print(
                 '[ASAN A3] fixed source-only optimizer updates={}'

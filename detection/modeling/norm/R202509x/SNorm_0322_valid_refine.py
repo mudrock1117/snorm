@@ -40,18 +40,88 @@ class _AdvSPRenderRecompute(torch.autograd.Function):
             result = render_net(x0, x1, x2)
             return extract_ahdr_render_tensor(result)
 
+    _a3_backward_index = 0
+
     @staticmethod
     def backward(ctx, grad_output):
         saved = ctx.saved_tensors
         needs = ctx.needs_input_grad[:3]
+        a3_checkpoint = (
+            os.environ.get(
+                'SNORM_ASAN_A3_GRAD_CHECKPOINT', '0') == '1'
+        )
+        trace = (
+            a3_checkpoint
+            and os.environ.get(
+                'SNORM_ASAN_A3_RECOMPUTE_DEBUG', '0') == '1'
+            and os.environ.get(
+                '_SNORM_ASAN_A3_RECOMPUTE_TRACE_ACTIVE', '0') == '1'
+            and int(os.environ.get('LOCAL_RANK', '0')) == 0
+            and torch.cuda.is_available()
+        )
+        _AdvSPRenderRecompute._a3_backward_index += 1
+        backward_index = _AdvSPRenderRecompute._a3_backward_index
+
+        def memory(stage):
+            if trace:
+                print(
+                    '[A3 RECOMPUTE MEMORY] {} index={} allocated={} '
+                    'reserved={} max={}'.format(
+                        stage, backward_index,
+                        int(torch.cuda.memory_allocated()),
+                        int(torch.cuda.memory_reserved()),
+                        int(torch.cuda.max_memory_allocated()),
+                    ),
+                    flush=True,
+                )
+
+        graph = getattr(torch.autograd, 'graph', None)
+        hooks = (
+            getattr(graph, 'saved_tensors_hooks', None)
+            if graph is not None else None
+        )
+        if a3_checkpoint and hooks is None:
+            raise RuntimeError(
+                'ASAN A3 memory-safe recompute requires '
+                'torch.autograd.graph.saved_tensors_hooks'
+            )
+
+        def pack(tensor):
+            if not tensor.is_cuda:
+                return (None, tensor)
+            return (tensor.device, tensor.detach().cpu())
+
+        def unpack(packed):
+            device, tensor = packed
+            if device is None:
+                return tensor
+            return tensor.to(device=device)
+
+        class _NoopHooks(object):
+            def __enter__(self):
+                return self
+            def __exit__(self, exc_type, exc_value, traceback):
+                return False
+
+        hook_ctx = (
+            hooks(pack, unpack)
+            if a3_checkpoint and hooks is not None else _NoopHooks()
+        )
+        memory('render_backward_enter')
         with torch.enable_grad():
+            # Detached leaf copies isolate the local recompute graph from the
+            # outer Step6->...->Step1 recurrent graph.
             inputs = tuple(
                 tensor.detach().requires_grad_(need)
                 for tensor, need in zip(saved, needs)
             )
-            result = ctx.render_net(*inputs)
-            output = extract_ahdr_render_tensor(result)
-            active = [tensor for tensor, need in zip(inputs, needs) if need]
+            with hook_ctx:
+                result = ctx.render_net(*inputs)
+                output = extract_ahdr_render_tensor(result)
+            memory('render_recompute_complete')
+            active = [
+                tensor for tensor, need in zip(inputs, needs) if need
+            ]
             if active:
                 grads_active = torch.autograd.grad(
                     output, active, grad_output,
@@ -60,10 +130,16 @@ class _AdvSPRenderRecompute(torch.autograd.Function):
                 )
             else:
                 grads_active = ()
+            memory('render_grad_complete')
+
         grad_iter = iter(grads_active)
         grads = tuple(
             next(grad_iter) if need else None for need in needs
         )
+        # Do not keep Python references to the local recompute graph after
+        # its input gradients have been materialized.
+        del result, output, active, inputs, saved, grads_active
+        memory('render_backward_exit')
         return grads + (None,)
 
 
