@@ -3925,6 +3925,11 @@ def main(det_cfg, args):
             print('[ASAN A3] ahdr_checkpoint=True')
             print('[ASAN A3] detector_backbone_checkpoint=True')
             print(
+                '[ASAN A3] checkpoint_backend='
+                'legacy_fine_grained_recompute'
+            )
+            print('[ASAN A3] saved_tensors_hooks_required=False')
+            print(
                 '[ASAN A3] recompute_memory_debug={}'
                 .format(_asan_a3_recompute_debug == '1')
             )

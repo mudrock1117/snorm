@@ -1,7 +1,103 @@
+import os
+from functools import partial
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from detection.modeling.norm.lib_pert import *
+
+
+class _A3FrozenMultiTensorStage(torch.autograd.Function):
+    """Legacy-PyTorch checkpoint for a frozen multi-input/output stage."""
+
+    @staticmethod
+    def forward(ctx, stage_name, step_index, stage, *inputs):
+        ctx.stage_name = stage_name
+        ctx.step_index = int(step_index)
+        ctx.stage = stage
+        ctx.save_for_backward(*inputs)
+        with torch.no_grad():
+            result = stage(*inputs)
+        if isinstance(result, (tuple, list)):
+            ctx.multiple_outputs = True
+            return tuple(result)
+        ctx.multiple_outputs = False
+        return result
+
+    @staticmethod
+    def backward(ctx, *grad_outputs):
+        saved = ctx.saved_tensors
+        needs = ctx.needs_input_grad[3:]
+        trace = (
+            os.environ.get(
+                'SNORM_ASAN_A3_RECOMPUTE_DEBUG', '0') == '1'
+            and os.environ.get(
+                '_SNORM_ASAN_A3_RECOMPUTE_TRACE_ACTIVE', '0') == '1'
+            and int(os.environ.get('LOCAL_RANK', '0')) == 0
+            and torch.cuda.is_available()
+        )
+
+        def memory(event):
+            if trace:
+                print(
+                    '[A3 RECOMPUTE MEMORY] step={} stage={} event={} '
+                    'allocated={} reserved={} max={}'.format(
+                        ctx.step_index, ctx.stage_name, event,
+                        int(torch.cuda.memory_allocated()),
+                        int(torch.cuda.memory_reserved()),
+                        int(torch.cuda.max_memory_allocated()),
+                    ),
+                    flush=True,
+                )
+
+        memory('enter')
+        with torch.enable_grad():
+            local_inputs = tuple(
+                tensor.detach().requires_grad_(need)
+                for tensor, need in zip(saved, needs)
+            )
+            local_result = ctx.stage(*local_inputs)
+            local_outputs = (
+                tuple(local_result)
+                if isinstance(local_result, (tuple, list))
+                else (local_result,)
+            )
+            used_pairs = [
+                (output, grad_output)
+                for output, grad_output
+                in zip(local_outputs, grad_outputs)
+                if grad_output is not None
+            ]
+            active = [
+                tensor for tensor, need
+                in zip(local_inputs, needs) if need
+            ]
+            active_indices = [
+                index for index, need in enumerate(needs) if need
+            ]
+            memory('recompute_complete')
+            if used_pairs and active:
+                grads_active = torch.autograd.grad(
+                    tuple(pair[0] for pair in used_pairs),
+                    tuple(active),
+                    tuple(pair[1] for pair in used_pairs),
+                    retain_graph=False,
+                    create_graph=False,
+                    allow_unused=True,
+                )
+            else:
+                grads_active = ()
+            memory('grad_complete')
+
+        input_grads = [None] * len(local_inputs)
+        for index, grad in zip(active_indices, grads_active):
+            input_grads[index] = grad
+        del (
+            local_result, local_outputs, used_pairs, active,
+            active_indices, local_inputs, saved, grads_active,
+        )
+        memory('exit')
+        return (None, None, None) + tuple(input_grads)
 
 
 def box_blur(x, kernel_size):
@@ -302,24 +398,61 @@ class AHDR(nn.Module):
 
         self.decoder = Decoder(base_ch)
 
+    def _attention_fusion_stage(self, index, f0_input, f1_input):
+        f0 = self.local_attn[index](f0_input)
+        f1 = self.local_attn[index](f1_input)
+        return self.cross_attn[index](f0, f1)
+
     def forward(self, x0, x1=None, x2=None):
         if x1 is None:
             x1 = torch.clamp(x0 + 0.25 * torch.tanh(self.input_branch(x0)), -1.0, 1.0)
 
-        f0_scales = self.encoder(x0)
-        f1_scales = self.encoder(x1)
+        a3_checkpoint = (
+            os.environ.get(
+                'SNORM_ASAN_AHDR_DET_SUPERVISION', '0') == '1'
+            and os.environ.get(
+                'SNORM_ASAN_A3_GRAD_CHECKPOINT', '0') == '1'
+            and self.training
+        )
+        if a3_checkpoint:
+            forward_index = getattr(
+                self, '_a3_checkpoint_forward_index', 0
+            ) + 1
+            self._a3_checkpoint_forward_index = forward_index
+            step_index = ((forward_index - 1) % 6) + 1
+            f0_scales = list(_A3FrozenMultiTensorStage.apply(
+                'encoder_x0', step_index, self.encoder, x0
+            ))
+            f1_scales = list(_A3FrozenMultiTensorStage.apply(
+                'encoder_x1', step_index, self.encoder, x1
+            ))
+        else:
+            f0_scales = self.encoder(x0)
+            f1_scales = self.encoder(x1)
 
         fused_feats = []
         attn = []
         for i in range(3):
-            f0 = self.local_attn[i](f0_scales[i])
-            f1 = self.local_attn[i](f1_scales[i])
-            fused, w_ = self.cross_attn[i](f0, f1)
+            if a3_checkpoint:
+                stage = partial(self._attention_fusion_stage, i)
+                fused, w_ = _A3FrozenMultiTensorStage.apply(
+                    'attention_fusion_scale{}'.format(i + 1),
+                    step_index, stage, f0_scales[i], f1_scales[i],
+                )
+            else:
+                f0 = self.local_attn[i](f0_scales[i])
+                f1 = self.local_attn[i](f1_scales[i])
+                fused, w_ = self.cross_attn[i](f0, f1)
             w_ = F.interpolate(w_, size=(f0_scales[0].size(-2), f0_scales[0].size(-1)), mode='bicubic')
             attn.append(w_)
             fused_feats.append(fused)
 
-        out = self.decoder(fused_feats)
+        if a3_checkpoint:
+            out = _A3FrozenMultiTensorStage.apply(
+                'decoder', step_index, self.decoder, *fused_feats
+            )
+        else:
+            out = self.decoder(fused_feats)
         if x2 is None:
             out = torch.tanh(out)
             restored = torch.clamp(x0 + out, -1.0, 1.0)
