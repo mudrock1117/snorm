@@ -520,8 +520,14 @@ def set_d1_frozen_detector_bn_eval(model):
             'SNORM_ASAN_FEATURE_CONSISTENCY', '0'
         ) == '1'
     )
+    _asan_a3 = (
+        _experiment == 'ASAN_A0'
+        and os.environ.get(
+            'SNORM_ASAN_AHDR_DET_SUPERVISION', '0'
+        ) == '1'
+    )
     if (_experiment not in ('D1', 'D2', 'D3', 'CDFKD')
-            and not _asan_a1):
+            and not _asan_a1 and not _asan_a3):
         return 0
 
     model_inner = model.module if hasattr(model, 'module') else model
@@ -535,7 +541,7 @@ def set_d1_frozen_detector_bn_eval(model):
         teacher.box_head_norm,
         teacher.rpn_eval,
         teacher.box_head_eval,
-    )
+    ) + ((teacher.proj_norm.render_net,) if _asan_a3 else ())
     batch_norm_types = (
         nn.BatchNorm1d, nn.BatchNorm2d, nn.BatchNorm3d,
         nn.SyncBatchNorm,
@@ -551,8 +557,12 @@ def set_d1_frozen_detector_bn_eval(model):
     ]
     if training_batch_norms:
         raise RuntimeError(
-            '[{}] frozen detector BatchNorm/SyncBatchNorm remained '
-            'in train mode'.format('ASAN A1' if _asan_a1 else 'D1')
+            '[{}] frozen detector/AHDR BatchNorm/SyncBatchNorm remained '
+            'in train mode'.format(
+                'ASAN A3' if _asan_a3 else (
+                    'ASAN A1' if _asan_a1 else 'D1'
+                )
+            )
         )
     if _experiment in ('D1', 'D2') and not teacher.proj_norm.render_net.training:
         raise RuntimeError('[D1] render_net must remain in train mode')
@@ -594,6 +604,7 @@ a3_controller=None):
     global is_update_memory
     d1_detection_gradient_checked = False
     asan_a1_gradient_checked = False
+    asan_a3_gradient_checked = False
     
     model_det.train()
     set_d1_frozen_detector_bn_eval(model_det)
@@ -720,6 +731,11 @@ a3_controller=None):
                             'SNORM_ASAN_OBJECT_AWARE_FEAT', '0'
                         ) == '1'
                     )
+                    _asan_a3_active = (
+                        os.environ.get(
+                            'SNORM_ASAN_AHDR_DET_SUPERVISION', '0'
+                        ) == '1'
+                    )
                     if _asan_a1_active:
                         _required_as.update({
                             'loss_feat', 'weighted_feat',
@@ -730,6 +746,13 @@ a3_controller=None):
                             'object_fraction', 'valid_object_images',
                             'total_gt_boxes', 'object_mask_sum',
                             'valid_mask_sum', 'mask_audit_passed',
+                        })
+                    if _asan_a3_active:
+                        _required_as.update({
+                            'det_loss_raw', 'det_loss_rpn_cls',
+                            'det_loss_rpn_box', 'det_loss_roi_cls',
+                            'det_loss_roi_box', 'weighted_det',
+                            'detector_bn_unchanged',
                         })
                     _missing_as = sorted(_required_as - set(_as.keys()))
                     if _missing_as:
@@ -757,6 +780,57 @@ a3_controller=None):
                                 'requires_grad=True'
                             )
                         model_det._asan_forward_contract_logged = True
+                    _a3_det_to_asan_grad = None
+                    if (_asan_a3_active
+                            and not asan_a3_gradient_checked):
+                        if target_loader is not None:
+                            raise RuntimeError(
+                                '[ASAN A3] target_loader must be None'
+                            )
+                        _a3_inner = (
+                            model_det.module
+                            if hasattr(model_det, 'module') else model_det
+                        )
+                        _a3_teacher = _a3_inner.teacher
+                        _a3_asan_parameters = [
+                            parameter for parameter in
+                            _a3_teacher.proj_norm.asan.parameters()
+                            if parameter.requires_grad
+                        ]
+                        _a3_det_grads = torch.autograd.grad(
+                            _as['det_loss_raw'], _a3_asan_parameters,
+                            retain_graph=True, allow_unused=True,
+                        )
+                        _a3_det_grad_squared = None
+                        for _a3_grad in _a3_det_grads:
+                            if _a3_grad is None:
+                                continue
+                            _a3_value = (
+                                _a3_grad.detach().float().pow(2).sum()
+                            )
+                            _a3_det_grad_squared = (
+                                _a3_value if _a3_det_grad_squared is None
+                                else _a3_det_grad_squared + _a3_value
+                            )
+                        _a3_det_to_asan_grad = (
+                            0.0 if _a3_det_grad_squared is None
+                            else float(
+                                _a3_det_grad_squared.sqrt().item()
+                            )
+                        )
+                        if (not math.isfinite(_a3_det_to_asan_grad)
+                                or _a3_det_to_asan_grad <= 0.0):
+                            raise RuntimeError(
+                                '[ASAN A3] detection loss has no gradient '
+                                'path to ASAN'
+                            )
+                        print(
+                            '[ASAN A3 GRADIENT PATH] '
+                            'det_to_asan_grad_norm={:.6e} > 0'.format(
+                                _a3_det_to_asan_grad
+                            ),
+                            flush=True,
+                        )
                     if _asan_debug_first_iteration:
                         print('[ASAN DEBUG] 16 backward begin', flush=True)
                         if (os.environ.get(
@@ -770,6 +844,83 @@ a3_controller=None):
                                 'SNORM_ASAN_DEBUG_SYNC', '0') == '1'
                                 and total_as.is_cuda):
                             torch.cuda.synchronize()
+                    if (_asan_a3_active
+                            and not asan_a3_gradient_checked):
+                        _a3_inner = (
+                            model_det.module
+                            if hasattr(model_det, 'module') else model_det
+                        )
+                        _a3_teacher = _a3_inner.teacher
+                        _a3_asan_parameters = list(
+                            _a3_teacher.proj_norm.asan.parameters()
+                        )
+                        _a3_detector_parameters = list(itertools.chain(
+                            _a3_teacher.backbone_0.parameters(),
+                            _a3_teacher.backbone_1.parameters(),
+                            _a3_teacher.backbone_2.parameters(),
+                            _a3_teacher.backbone_3.parameters(),
+                            _a3_teacher.rpn_norm.parameters(),
+                            _a3_teacher.box_head_norm.parameters(),
+                        ))
+                        _a3_ahdr_parameters = list(
+                            _a3_teacher.proj_norm.render_net.parameters()
+                        )
+                        _a3_asan_grad = _parameter_grad_norm(
+                            _a3_asan_parameters
+                        )
+                        _a3_detector_grad = _parameter_grad_norm(
+                            _a3_detector_parameters
+                        )
+                        _a3_ahdr_grad = _parameter_grad_norm(
+                            _a3_ahdr_parameters
+                        )
+                        if _a3_asan_grad <= 0.0:
+                            raise RuntimeError(
+                                '[ASAN A3] total loss produced no ASAN '
+                                'gradient'
+                            )
+                        for _a3_name, _a3_parameters, _a3_grad_norm in (
+                                ('detector', _a3_detector_parameters,
+                                 _a3_detector_grad),
+                                ('AHDR', _a3_ahdr_parameters,
+                                 _a3_ahdr_grad)):
+                            if any(
+                                    parameter.requires_grad
+                                    for parameter in _a3_parameters):
+                                raise RuntimeError(
+                                    '[ASAN A3] %s parameters are trainable'
+                                    % _a3_name
+                                )
+                            if _a3_grad_norm != 0.0:
+                                raise RuntimeError(
+                                    '[ASAN A3] frozen %s received gradient '
+                                    '%.6e' % (
+                                        _a3_name, _a3_grad_norm
+                                    )
+                                )
+                        if len(_a3_asan_parameters) == 0 or sum(
+                                parameter.numel()
+                                for parameter in _a3_asan_parameters
+                        ) != 1713:
+                            raise RuntimeError(
+                                '[ASAN A3] ASAN trainable parameter count '
+                                'must be 1713'
+                            )
+                        if not _as['detector_bn_unchanged']:
+                            raise RuntimeError(
+                                '[ASAN A3] frozen BN state audit failed'
+                            )
+                        print(
+                            '[ASAN A3 GRADIENT AUDIT] '
+                            'asan={:.6e} det_to_asan={:.6e} '
+                            'detector={:.6e} ahdr={:.6e} bn_unchanged=True'
+                            .format(
+                                _a3_asan_grad, _a3_det_to_asan_grad,
+                                _a3_detector_grad, _a3_ahdr_grad,
+                            ),
+                            flush=True,
+                        )
+                        asan_a3_gradient_checked = True
                     if (_asan_a1_active
                             and not asan_a1_gradient_checked):
                         if _asan_a2_active:
@@ -916,7 +1067,53 @@ a3_controller=None):
                     metric_logger.update(asan_total=total_as)
                     if (dist_utils.is_main_process()
                             and global_step % max(1, print_freq) == 0):
-                        if _asan_a2_active:
+                        if _asan_a3_active:
+                            print(
+                                '[ASAN A3 TRAIN] step={} degradation={} '
+                                'asan_total={:.6f} asan_rec={:.6f} '
+                                'asan_ssim={:.6f} asan_edge={:.6f} '
+                                'asan_identity={:.6f} '
+                                'det_loss_raw={:.6f} '
+                                'det_loss_rpn_cls={:.6f} '
+                                'det_loss_rpn_box={:.6f} '
+                                'det_loss_roi_cls={:.6f} '
+                                'det_loss_roi_box={:.6f} '
+                                'weighted_det={:.6f} alpha_mean={:.6f}'
+                                .format(
+                                    global_step, _as['degradation'],
+                                    float(_as['loss_total'].detach().item()),
+                                    float(_as['loss_rec'].detach().item()),
+                                    float(_as['loss_ssim'].detach().item()),
+                                    float(_as['loss_edge'].detach().item()),
+                                    float(
+                                        _as['loss_identity'].detach().item()
+                                    ),
+                                    float(
+                                        _as['det_loss_raw'].detach().item()
+                                    ),
+                                    float(
+                                        _as['det_loss_rpn_cls']
+                                        .detach().item()
+                                    ),
+                                    float(
+                                        _as['det_loss_rpn_box']
+                                        .detach().item()
+                                    ),
+                                    float(
+                                        _as['det_loss_roi_cls']
+                                        .detach().item()
+                                    ),
+                                    float(
+                                        _as['det_loss_roi_box']
+                                        .detach().item()
+                                    ),
+                                    float(
+                                        _as['weighted_det'].detach().item()
+                                    ),
+                                    float(_as['alpha_mean'].detach().item()),
+                                )
+                            )
+                        elif _asan_a2_active:
                             print(
                                 '[ASAN A2 TRAIN] step={} degradation={} '
                                 'asan_total={:.6f} asan_rec={:.6f} '
@@ -3547,6 +3744,65 @@ def main(det_cfg, args):
             'SNORM_ASAN_OBJECT_AWARE_FEAT requires '
             'SNORM_ASAN_FEATURE_CONSISTENCY=1'
         )
+    _asan_ahdr_det_raw = os.environ.get(
+        'SNORM_ASAN_AHDR_DET_SUPERVISION', '0'
+    ).strip()
+    if _asan_ahdr_det_raw not in ('0', '1'):
+        raise ValueError(
+            'SNORM_ASAN_AHDR_DET_SUPERVISION must be 0 or 1'
+        )
+    _asan_ahdr_det = _asan_ahdr_det_raw == '1'
+    _asan_lambda_det = float(os.environ.get(
+        'SNORM_ASAN_LAMBDA_DET', '0.05'
+    ))
+    if _asan_ahdr_det:
+        if _asan_feature_consistency or _asan_object_aware_feat:
+            raise RuntimeError(
+                'ASAN A3 is mutually exclusive with A1/A2 feature losses'
+            )
+        if args.test_only:
+            raise RuntimeError(
+                'SNORM_ASAN_AHDR_DET_SUPERVISION is training-only'
+            )
+        if (not _asan_a0 or _input_normalizer != 'asan'
+                or not _asan_no_adverse_prior):
+            raise RuntimeError(
+                'ASAN A3 requires SNORM_EXPERIMENT=ASAN_A0, '
+                'SNORM_INPUT_NORMALIZER=asan, and '
+                'SNORM_ASAN_DEGRADATION=no_adverse_prior'
+            )
+        if (not math.isfinite(_asan_lambda_det)
+                or abs(_asan_lambda_det - 0.05) > 1e-12):
+            raise RuntimeError(
+                'ASAN A3 first run requires SNORM_ASAN_LAMBDA_DET=0.05'
+            )
+        if (int(os.environ.get('SNORM_STEPS', '6')) != 6
+                or abs(float(os.environ.get(
+                    'SNORM_RES_W', '0.6')) - 0.6) > 1e-12
+                or os.environ.get('SNORM_STEP6_SRC', '5') != '5'
+                or abs(float(os.environ.get(
+                    'SNORM_EMA', '0.85')) - 0.85) > 1e-12):
+            raise RuntimeError(
+                'ASAN A3 requires fixed Official E2 Step6 settings'
+            )
+        print(
+            'ASAN A3 AHDR-aware Source Detection Supervision active'
+        )
+        print('[ASAN A3] source_only=True')
+        print('[ASAN A3] target_loader=None')
+        print('[ASAN A3] degradation=no_adverse_prior')
+        print('[ASAN A3] haze_prior=False')
+        print('[ASAN A3] lowlight_prior=False')
+        print('[ASAN A3] feature_consistency=False')
+        print('[ASAN A3] object_aware_feature=False')
+        print('[ASAN A3] ahdr_detection_supervision=True')
+        print('[ASAN A3] lambda_det=0.05')
+        print('[ASAN A3] ahdr_steps=6')
+        print('[ASAN A3] res_w=0.6')
+        print('[ASAN A3] step6_src=5')
+        print('[ASAN A3] ema=0.85')
+        print('[ASAN A3] detector trainable params=0')
+        print('[ASAN A3] AHDR trainable params=0')
     _asan_lambda_feat = 0.05
     _asan_object_weight = 1.0
     _asan_background_weight = 0.1
@@ -3708,9 +3964,11 @@ def main(det_cfg, args):
         else:
             target_loader = build_data_loaders(det_cfg.DATASETS.TARGETS, transforms=det_cfg.INPUT.TRANSFORMS_TRAIN, is_train=True, distributed=args.distributed,
                                            batch_size=det_cfg.SOLVER.BATCH_SIZE, num_workers=0, shuffle=True)
-        if _asan_feature_consistency and target_loader is not None:
+        if ((_asan_feature_consistency or _asan_ahdr_det)
+                and target_loader is not None):
             raise RuntimeError(
-                'ASAN A1 source-only protocol requires target_loader=None'
+                'ASAN A1/A2/A3 source-only protocol requires '
+                'target_loader=None'
             )
         if os.environ.get('SNORM_EXPERIMENT', 'E0') in ('B1', 'B2', 'C1', 'C2', 'C3', 'C3V2'):
             _configured_batch = int(det_cfg.SOLVER.BATCH_SIZE)
@@ -4533,9 +4791,12 @@ def main(det_cfg, args):
             _asan_prior_work_dir = os.path.abspath(
                 './debug/city_2_foggy/'
                 + (
-                    'ASAN_A2_ObjectAwareFeat_sourceonly_ddp3'
-                    if _asan_object_aware_feat
+                    'ASAN_A3_AHDRAwareDet_sourceonly_ddp3'
+                    if _asan_ahdr_det
                     else (
+                        'ASAN_A2_ObjectAwareFeat_sourceonly_ddp3'
+                        if _asan_object_aware_feat
+                        else (
                         'ASAN_A1_NoAdversePrior_FeatCons_sourceonly_ddp3'
                         if _asan_feature_consistency
                         else (
@@ -4544,18 +4805,23 @@ def main(det_cfg, args):
                             else 'ASAN_A0_NoLowLight_sourceonly_ddp3'
                         )
                     )
+                    )
                 )
             )
             _asan_prior_label = (
-                'A2-ObjectAwareFeat'
-                if _asan_object_aware_feat
+                'A3-AHDRAwareDet'
+                if _asan_ahdr_det
                 else (
+                    'A2-ObjectAwareFeat'
+                    if _asan_object_aware_feat
+                    else (
                     'A1-NoAdversePrior-FeatCons'
                     if _asan_feature_consistency
                     else (
                         'NoAdversePrior'
                         if _asan_no_adverse_prior else 'NoLowLight'
                     )
+                )
                 )
             )
             if os.path.abspath(work_dir) != _asan_prior_work_dir:
@@ -4971,10 +5237,12 @@ def main(det_cfg, args):
                       'SNORM_ASAN_LR', str(_base_lr)
                   ))
                   print('[ASAN A0] ASAN trainable parameters:', _asan_count)
-                  if _asan_feature_consistency:
+                  if _asan_feature_consistency or _asan_ahdr_det:
                       print(
                           '[ASAN {}] ASAN trainable params=1713'.format(
-                              'A2' if _asan_object_aware_feat else 'A1'
+                              'A3' if _asan_ahdr_det else (
+                                  'A2' if _asan_object_aware_feat else 'A1'
+                              )
                           )
                       )
                   print('[ASAN A0] total model parameters:', _total_count)

@@ -300,6 +300,131 @@ class FasterRCNN(nn.Module):
                         'SNORM_ASAN_FEATURE_CONSISTENCY', '0'
                     ) == '1'
                 )
+                _asan_ahdr_det = (
+                    os.environ.get(
+                        'SNORM_ASAN_AHDR_DET_SUPERVISION', '0'
+                    ) == '1'
+                )
+                if _asan_ahdr_det:
+                    if _asan_feature_consistency or os.environ.get(
+                            'SNORM_ASAN_OBJECT_AWARE_FEAT', '0') == '1':
+                        raise RuntimeError(
+                            'ASAN A3 is mutually exclusive with A1/A2 '
+                            'feature consistency'
+                        )
+                    _restored_input = asan_stats.pop(
+                        '_feature_restored_input', None
+                    )
+                    asan_stats.pop('_feature_clean_input', None)
+                    if _restored_input is None:
+                        raise RuntimeError(
+                            'ASAN A3 restored input is missing'
+                        )
+
+                    _frozen_modules = (
+                        self.teacher.backbone_0,
+                        self.teacher.backbone_1,
+                        self.teacher.backbone_2,
+                        self.teacher.backbone_3,
+                        self.teacher.rpn_norm,
+                        self.teacher.box_head_norm,
+                        self.teacher.proj_norm.render_net,
+                    )
+                    _bn_snapshots = []
+                    for _frozen_module in _frozen_modules:
+                        for _submodule in _frozen_module.modules():
+                            if isinstance(
+                                    _submodule,
+                                    torch.nn.modules.batchnorm._BatchNorm):
+                                _submodule.eval()
+                                _bn_snapshots.append((
+                                    _submodule,
+                                    (
+                                        _submodule.running_mean.detach().clone()
+                                        if _submodule.running_mean is not None
+                                        else None
+                                    ),
+                                    (
+                                        _submodule.running_var.detach().clone()
+                                        if _submodule.running_var is not None
+                                        else None
+                                    ),
+                                ))
+
+                    # The restored tensor retains the ASAN graph.  Reuse the
+                    # exact fixed-Step6 SNorm/AHDR implementation, skipping
+                    # only a second ASAN normalization of this tensor.
+                    _ahdr_output, _ = self.teacher.dist_prog(
+                        _restored_input, targets_, stride=8,
+                        domain='source', moe_mode=7,
+                        force_eval_render=True,
+                        pre_normalized_input=True,
+                    )
+                    _detector_feature = self.teacher.back_norm_w_snorm(
+                        _ahdr_output
+                    )
+                    (_proposals, _rpn_losses, _, _) = self.teacher.rpn_norm(
+                        tc_images, _detector_feature, img_metas, targets_
+                    )
+                    (_, _box_losses, _, _, _, _, _, _, _) = (
+                        self.teacher.box_head_norm(
+                            _detector_feature, _proposals,
+                            img_metas, targets_,
+                        )
+                    )
+                    _required_rpn = ('rpn_cls_loss', 'rpn_reg_loss')
+                    _required_box = ('rcnn_cls_loss', 'rcnn_reg_loss')
+                    _missing_det = [
+                        key for key in _required_rpn
+                        if key not in _rpn_losses
+                    ] + [
+                        key for key in _required_box
+                        if key not in _box_losses
+                    ]
+                    if _missing_det:
+                        raise RuntimeError(
+                            'ASAN A3 native detector losses missing: %s'
+                            % _missing_det
+                        )
+                    _det_components = {
+                        'det_loss_rpn_cls': _rpn_losses['rpn_cls_loss'],
+                        'det_loss_rpn_box': _rpn_losses['rpn_reg_loss'],
+                        'det_loss_roi_cls': _box_losses['rcnn_cls_loss'],
+                        'det_loss_roi_box': _box_losses['rcnn_reg_loss'],
+                    }
+                    _det_loss_raw = sum(_det_components.values())
+                    _lambda_det = float(os.environ.get(
+                        'SNORM_ASAN_LAMBDA_DET', '0.05'
+                    ))
+                    _weighted_det = _lambda_det * _det_loss_raw
+                    if (not bool(torch.isfinite(_det_loss_raw).item())
+                            or not bool(
+                                torch.isfinite(_weighted_det).item())):
+                        raise RuntimeError(
+                            'ASAN A3 produced non-finite detection loss'
+                        )
+                    _bn_unchanged = True
+                    for _bn, _mean_before, _var_before in _bn_snapshots:
+                        if (_mean_before is not None and not torch.equal(
+                                _mean_before, _bn.running_mean.detach())):
+                            _bn_unchanged = False
+                        if (_var_before is not None and not torch.equal(
+                                _var_before, _bn.running_var.detach())):
+                            _bn_unchanged = False
+                    if not _bn_unchanged:
+                        raise RuntimeError(
+                            'ASAN A3 frozen BN running statistics changed'
+                        )
+                    _loss_total = (
+                        asan_losses['asan_total'] + _weighted_det
+                    )
+                    asan_losses['asan_total'] = _loss_total
+                    asan_stats['loss_total'] = _loss_total
+                    asan_stats['det_loss_raw'] = _det_loss_raw
+                    asan_stats['weighted_det'] = _weighted_det
+                    asan_stats['detector_bn_unchanged'] = _bn_unchanged
+                    for _name, _value in _det_components.items():
+                        asan_stats[_name] = _value
                 if _asan_feature_consistency:
                     if os.environ.get(
                             'SNORM_ASAN_DEGRADATION', ''

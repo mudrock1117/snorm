@@ -952,8 +952,10 @@ class SNorm(nn.Module):
             'alpha_mean': alpha_mean,
             'debug_first': debug,
         }
-        if os.environ.get(
-                'SNORM_ASAN_FEATURE_CONSISTENCY', '0') == '1':
+        if (os.environ.get(
+                'SNORM_ASAN_FEATURE_CONSISTENCY', '0') == '1'
+                or os.environ.get(
+                    'SNORM_ASAN_AHDR_DET_SUPERVISION', '0') == '1'):
             # Detector features consume the same [-1, 1] representation as
             # formal inference.  The clean tensor is a detached reference;
             # the restored tensor retains the ASAN graph.
@@ -963,7 +965,7 @@ class SNorm(nn.Module):
             stats['_feature_restored_input'] = self.norm_forward(restored)
         return losses, stats
 
-    def forward(self, feats, use_moe=False, use_moe_fusion=False, moe_mode=0, moe_mark=None, targets=None, force_eval_render=False, d1_det_checkpoint=False, cdfkd_joint_checkpoint=False):
+    def forward(self, feats, use_moe=False, use_moe_fusion=False, moe_mode=0, moe_mark=None, targets=None, force_eval_render=False, d1_det_checkpoint=False, cdfkd_joint_checkpoint=False, pre_normalized_input=False):
         self._d1_det_checkpoint_active = bool(d1_det_checkpoint)
         self._cdfkd_joint_checkpoint_active = bool(cdfkd_joint_checkpoint)
         ################## segnet ####################
@@ -1420,6 +1422,19 @@ class SNorm(nn.Module):
                 feats_0 = self._apply_input_normalizer(
                     _normalizer_input, legacy_ema=0.0
                 )
+            elif pre_normalized_input:
+                if (os.environ.get(
+                        'SNORM_ASAN_AHDR_DET_SUPERVISION', '0') != '1'
+                        or not self.training
+                        or not force_eval_render):
+                    raise RuntimeError(
+                        'pre_normalized_input is reserved for differentiable '
+                        'ASAN A3 training'
+                    )
+                # feats is exactly norm_forward(ASAN(degraded source)).
+                # Skip only the duplicate ASAN application; the original
+                # fixed-Step6 SNorm/AHDR path below is unchanged.
+                feats_0 = feats
             else:
                 feats_0 = self._apply_input_normalizer(
                     feats, legacy_ema=0.0
