@@ -359,6 +359,10 @@ class FasterRCNN(nn.Module):
                         _clean_rgb, _degraded_rgb, _restored_rgb,
                         _teacher_rgb, _teacher_residual,
                     )
+                    if any(t.numel() == 0 for t in _a4_tensors):
+                        raise RuntimeError(
+                            'ASAN A4 produced an empty RGB tensor'
+                        )
                     if any(not bool(torch.isfinite(t).all().item())
                            for t in _a4_tensors):
                         raise RuntimeError(
@@ -368,12 +372,36 @@ class FasterRCNN(nn.Module):
                     _source_max = float(_clean_rgb.max().item())
                     _teacher_min = float(_teacher_rgb.min().item())
                     _teacher_max = float(_teacher_rgb.max().item())
-                    if (_source_min < -1e-4 or _source_max > 1.0001
-                            or _teacher_min < -0.25
-                            or _teacher_max > 1.25):
+                    if _source_min < -1e-4 or _source_max > 1.0001:
                         raise RuntimeError(
-                            'ASAN A4 unreasonable RGB range'
+                            'ASAN A4 clean source is outside [0, 1] domain'
                         )
+                    _teacher_residual_mean = float(
+                        _teacher_residual.abs().mean().item()
+                    )
+                    _teacher_range_warning = (
+                        _teacher_min < 0.0 or _teacher_max > 1.0
+                        or _teacher_residual_mean > 0.5
+                    )
+                    if (_teacher_range_warning
+                            and int(os.environ.get(
+                                'LOCAL_RANK', '0')) == 0
+                            and not getattr(
+                                self,
+                                '_asan_a4_range_warning_logged',
+                                False)):
+                        print(
+                            '[ASAN A4 RANGE WARNING] '
+                            'source_range=({:.6g},{:.6g}) '
+                            'teacher_range=({:.6g},{:.6g}) '
+                            'teacher_residual_abs_mean={:.6g}'.format(
+                                _source_min, _source_max,
+                                _teacher_min, _teacher_max,
+                                _teacher_residual_mean,
+                            ),
+                            flush=True,
+                        )
+                        self._asan_a4_range_warning_logged = True
                     _buffers_after = dict(_teacher_module.named_buffers())
                     _state_unchanged = all(
                         torch.equal(value, _buffers_after[name].detach())
