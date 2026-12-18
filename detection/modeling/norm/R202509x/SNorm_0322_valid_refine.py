@@ -956,7 +956,9 @@ class SNorm(nn.Module):
         if (os.environ.get(
                 'SNORM_ASAN_FEATURE_CONSISTENCY', '0') == '1'
                 or os.environ.get(
-                    'SNORM_ASAN_AHDR_DET_SUPERVISION', '0') == '1'):
+                    'SNORM_ASAN_AHDR_DET_SUPERVISION', '0') == '1'
+                or os.environ.get(
+                    'SNORM_ASAN_AHDR_RESIDUAL_GUIDANCE', '0') == '1'):
             # Detector features consume the same [-1, 1] representation as
             # formal inference.  The clean tensor is a detached reference;
             # the restored tensor retains the ASAN graph.
@@ -964,9 +966,14 @@ class SNorm(nn.Module):
                 clean
             ).detach()
             stats['_feature_restored_input'] = self.norm_forward(restored)
+        if os.environ.get(
+                'SNORM_ASAN_AHDR_RESIDUAL_GUIDANCE', '0') == '1':
+            stats['_a4_clean_rgb'] = clean.detach()
+            stats['_a4_degraded_rgb'] = degraded.detach()
+            stats['_a4_restored_rgb'] = restored
         return losses, stats
 
-    def forward(self, feats, use_moe=False, use_moe_fusion=False, moe_mode=0, moe_mark=None, targets=None, force_eval_render=False, d1_det_checkpoint=False, cdfkd_joint_checkpoint=False, pre_normalized_input=False, a3_grad_checkpoint=False):
+    def forward(self, feats, use_moe=False, use_moe_fusion=False, moe_mode=0, moe_mark=None, targets=None, force_eval_render=False, d1_det_checkpoint=False, cdfkd_joint_checkpoint=False, pre_normalized_input=False, a3_grad_checkpoint=False, a4_legacy_teacher=False):
         self._d1_det_checkpoint_active = bool(d1_det_checkpoint)
         self._cdfkd_joint_checkpoint_active = bool(cdfkd_joint_checkpoint)
         self._a3_grad_checkpoint_active = bool(a3_grad_checkpoint)
@@ -1423,6 +1430,19 @@ class SNorm(nn.Module):
                     )
                 feats_0 = self._apply_input_normalizer(
                     _normalizer_input, legacy_ema=0.0
+                )
+            elif a4_legacy_teacher:
+                if (os.environ.get(
+                        'SNORM_ASAN_AHDR_RESIDUAL_GUIDANCE', '0') != '1'
+                        or not self.training
+                        or not force_eval_render):
+                    raise RuntimeError(
+                        'a4_legacy_teacher is reserved for read-only A4 '
+                        'training guidance'
+                    )
+                feats_0 = self.user_norm_v2(
+                    feats, mode=0, kernel_sz_set=[1, 1],
+                    w_a=1.0, w_u=1.0, ema=0.0,
                 )
             elif pre_normalized_input:
                 if (os.environ.get(

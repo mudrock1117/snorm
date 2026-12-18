@@ -526,8 +526,14 @@ def set_d1_frozen_detector_bn_eval(model):
             'SNORM_ASAN_AHDR_DET_SUPERVISION', '0'
         ) == '1'
     )
+    _asan_a4 = (
+        _experiment == 'ASAN_A0'
+        and os.environ.get(
+            'SNORM_ASAN_AHDR_RESIDUAL_GUIDANCE', '0'
+        ) == '1'
+    )
     if (_experiment not in ('D1', 'D2', 'D3', 'CDFKD')
-            and not _asan_a1 and not _asan_a3):
+            and not _asan_a1 and not _asan_a3 and not _asan_a4):
         return 0
 
     model_inner = model.module if hasattr(model, 'module') else model
@@ -541,7 +547,8 @@ def set_d1_frozen_detector_bn_eval(model):
         teacher.box_head_norm,
         teacher.rpn_eval,
         teacher.box_head_eval,
-    ) + ((teacher.proj_norm.render_net,) if _asan_a3 else ())
+    ) + ((teacher.proj_norm.render_net,)
+         if (_asan_a3 or _asan_a4) else ())
     batch_norm_types = (
         nn.BatchNorm1d, nn.BatchNorm2d, nn.BatchNorm3d,
         nn.SyncBatchNorm,
@@ -559,8 +566,10 @@ def set_d1_frozen_detector_bn_eval(model):
         raise RuntimeError(
             '[{}] frozen detector/AHDR BatchNorm/SyncBatchNorm remained '
             'in train mode'.format(
-                'ASAN A3' if _asan_a3 else (
-                    'ASAN A1' if _asan_a1 else 'D1'
+                'ASAN A4' if _asan_a4 else (
+                    'ASAN A3' if _asan_a3 else (
+                        'ASAN A1' if _asan_a1 else 'D1'
+                    )
                 )
             )
         )
@@ -605,6 +614,7 @@ a3_controller=None):
     d1_detection_gradient_checked = False
     asan_a1_gradient_checked = False
     asan_a3_gradient_checked = False
+    asan_a4_gradient_checked = False
     
     model_det.train()
     set_d1_frozen_detector_bn_eval(model_det)
@@ -736,6 +746,11 @@ a3_controller=None):
                             'SNORM_ASAN_AHDR_DET_SUPERVISION', '0'
                         ) == '1'
                     )
+                    _asan_a4_active = (
+                        os.environ.get(
+                            'SNORM_ASAN_AHDR_RESIDUAL_GUIDANCE', '0'
+                        ) == '1'
+                    )
                     if _asan_a1_active:
                         _required_as.update({
                             'loss_feat', 'weighted_feat',
@@ -753,6 +768,17 @@ a3_controller=None):
                             'det_loss_rpn_box', 'det_loss_roi_cls',
                             'det_loss_roi_box', 'weighted_det',
                             'detector_bn_unchanged',
+                        })
+                    if _asan_a4_active:
+                        _required_as.update({
+                            'loss_a0', 'loss_ahdr_guide',
+                            'weighted_ahdr_guide',
+                            'asan_residual_abs_mean',
+                            'teacher_residual_abs_mean',
+                            'teacher_requires_grad',
+                            'teacher_state_unchanged',
+                            'a4_source_shape', 'a4_teacher_shape',
+                            'a4_source_range', 'a4_teacher_range',
                         })
                     _missing_as = sorted(_required_as - set(_as.keys()))
                     if _missing_as:
@@ -989,6 +1015,124 @@ a3_controller=None):
                             ),
                             flush=True,
                         )
+                    if (_asan_a4_active
+                            and not asan_a4_gradient_checked):
+                        _a4_inner = (
+                            model_det.module
+                            if hasattr(model_det, 'module') else model_det
+                        )
+                        _a4_teacher = _a4_inner.teacher
+                        _a4_asan_parameters = list(
+                            _a4_teacher.proj_norm.asan.parameters()
+                        )
+                        _a4_detector_parameters = list(itertools.chain(
+                            _a4_teacher.backbone_0.parameters(),
+                            _a4_teacher.backbone_1.parameters(),
+                            _a4_teacher.backbone_2.parameters(),
+                            _a4_teacher.backbone_3.parameters(),
+                            _a4_teacher.rpn_norm.parameters(),
+                            _a4_teacher.box_head_norm.parameters(),
+                        ))
+                        _a4_ahdr_parameters = list(
+                            _a4_teacher.proj_norm.render_net.parameters()
+                        )
+                        _a4_asan_grad = _parameter_grad_norm(
+                            _a4_asan_parameters
+                        )
+                        _a4_detector_grad = _parameter_grad_norm(
+                            _a4_detector_parameters
+                        )
+                        _a4_ahdr_grad = _parameter_grad_norm(
+                            _a4_ahdr_parameters
+                        )
+                        _a4_trainable = sum(
+                            parameter.numel()
+                            for parameter in _a4_asan_parameters
+                            if parameter.requires_grad
+                        )
+                        _a4_total = float(
+                            _as['loss_total'].detach().item()
+                        )
+                        _a4_expected = (
+                            float(_as['loss_a0'].detach().item())
+                            + float(
+                                _as['weighted_ahdr_guide'].detach().item()
+                            )
+                        )
+                        if target_loader is not None:
+                            raise RuntimeError(
+                                '[ASAN A4] target_loader must be None'
+                            )
+                        if _a4_trainable != 1713:
+                            raise RuntimeError(
+                                '[ASAN A4] ASAN trainable parameter count '
+                                'must be 1713, got {}'.format(_a4_trainable)
+                            )
+                        if (not math.isfinite(_a4_asan_grad)
+                                or _a4_asan_grad <= 0.0):
+                            raise RuntimeError(
+                                '[ASAN A4] guidance produced no ASAN gradient'
+                            )
+                        if (_a4_detector_grad != 0.0
+                                or _a4_ahdr_grad != 0.0):
+                            raise RuntimeError(
+                                '[ASAN A4] frozen detector/AHDR received grad'
+                            )
+                        if any(
+                                parameter.requires_grad
+                                for parameter in itertools.chain(
+                                    _a4_detector_parameters,
+                                    _a4_ahdr_parameters,
+                                )):
+                            raise RuntimeError(
+                                '[ASAN A4] detector/AHDR must stay frozen'
+                            )
+                        if (bool(_as['teacher_requires_grad'])
+                                or not bool(
+                                    _as['teacher_state_unchanged']
+                                )):
+                            raise RuntimeError(
+                                '[ASAN A4] teacher read-only audit failed'
+                            )
+                        if abs(_a4_total - _a4_expected) > 1e-6:
+                            raise RuntimeError(
+                                '[ASAN A4] loss formula mismatch'
+                            )
+                        if dist_utils.is_main_process():
+                            if not getattr(
+                                    model_det,
+                                    '_asan_a4_teacher_logged',
+                                    False):
+                                print(
+                                    '[ASAN A4 TEACHER] source_shape={} '
+                                    'teacher_shape={} source_range={} '
+                                    'teacher_range={} '
+                                    'teacher_residual_abs_mean={:.6e} '
+                                    'eta=0.10 lambda=0.05'.format(
+                                        _as['a4_source_shape'],
+                                        _as['a4_teacher_shape'],
+                                        _as['a4_source_range'],
+                                        _as['a4_teacher_range'],
+                                        float(
+                                            _as[
+                                                'teacher_residual_abs_mean'
+                                            ].detach().item()
+                                        ),
+                                    ),
+                                    flush=True,
+                                )
+                                model_det._asan_a4_teacher_logged = True
+                            print(
+                                '[ASAN A4 GRAD AUDIT] asan_grad={:.6e} '
+                                'detector_grad={:.6e} ahdr_grad={:.6e} '
+                                'teacher_requires_grad=False '
+                                'teacher_state_unchanged=True PASS'.format(
+                                    _a4_asan_grad, _a4_detector_grad,
+                                    _a4_ahdr_grad,
+                                ),
+                                flush=True,
+                            )
+                        asan_a4_gradient_checked = True
                     if (_asan_a1_active
                             and not asan_a1_gradient_checked):
                         if _asan_a2_active:
@@ -1135,7 +1279,46 @@ a3_controller=None):
                     metric_logger.update(asan_total=total_as)
                     if (dist_utils.is_main_process()
                             and global_step % max(1, print_freq) == 0):
-                        if _asan_a3_active:
+                        if _asan_a4_active:
+                            print(
+                                '[ASAN A4 TRAIN] step={} degradation={} '
+                                'asan_total={:.6f} asan_a0={:.6f} '
+                                'asan_rec={:.6f} asan_ssim={:.6f} '
+                                'asan_edge={:.6f} asan_identity={:.6f} '
+                                'ahdr_guide={:.6f} '
+                                'weighted_ahdr_guide={:.6f} '
+                                'asan_residual_abs_mean={:.6f} '
+                                'teacher_residual_abs_mean={:.6f} '
+                                'alpha_mean={:.6f}'.format(
+                                    global_step, _as['degradation'],
+                                    float(_as['loss_total'].detach().item()),
+                                    float(_as['loss_a0'].detach().item()),
+                                    float(_as['loss_rec'].detach().item()),
+                                    float(_as['loss_ssim'].detach().item()),
+                                    float(_as['loss_edge'].detach().item()),
+                                    float(
+                                        _as['loss_identity'].detach().item()
+                                    ),
+                                    float(
+                                        _as['loss_ahdr_guide']
+                                        .detach().item()
+                                    ),
+                                    float(
+                                        _as['weighted_ahdr_guide']
+                                        .detach().item()
+                                    ),
+                                    float(
+                                        _as['asan_residual_abs_mean']
+                                        .detach().item()
+                                    ),
+                                    float(
+                                        _as['teacher_residual_abs_mean']
+                                        .detach().item()
+                                    ),
+                                    float(_as['alpha_mean'].detach().item()),
+                                )
+                            )
+                        elif _asan_a3_active:
                             print(
                                 '[ASAN A3 TRAIN] step={} degradation={} '
                                 'asan_total={:.6f} asan_rec={:.6f} '
@@ -3837,6 +4020,20 @@ def main(det_cfg, args):
     _asan_lambda_det = float(os.environ.get(
         'SNORM_ASAN_LAMBDA_DET', '0.05'
     ))
+    _asan_a4_raw = os.environ.get(
+        'SNORM_ASAN_AHDR_RESIDUAL_GUIDANCE', '0'
+    ).strip()
+    if _asan_a4_raw not in ('0', '1'):
+        raise ValueError(
+            'SNORM_ASAN_AHDR_RESIDUAL_GUIDANCE must be 0 or 1'
+        )
+    _asan_a4 = _asan_a4_raw == '1'
+    _asan_lambda_ahdr_guide = float(os.environ.get(
+        'SNORM_ASAN_LAMBDA_AHDR_GUIDE', '0.05'
+    ))
+    _asan_ahdr_guide_eta = float(os.environ.get(
+        'SNORM_ASAN_AHDR_GUIDE_ETA', '0.10'
+    ))
     _asan_a3_checkpoint_raw = os.environ.get(
         'SNORM_ASAN_A3_GRAD_CHECKPOINT', '0'
     ).strip()
@@ -3938,6 +4135,59 @@ def main(det_cfg, args):
                 '[ASAN A3] fixed source-only optimizer updates={}'
                 .format(_asan_max_train_steps)
             )
+    if _asan_a4:
+        if (_asan_feature_consistency or _asan_object_aware_feat
+                or _asan_ahdr_det):
+            raise RuntimeError(
+                'ASAN A4 is mutually exclusive with A1/A2/A3'
+            )
+        if args.test_only:
+            raise RuntimeError(
+                'SNORM_ASAN_AHDR_RESIDUAL_GUIDANCE is training-only'
+            )
+        if (not _asan_a0 or _input_normalizer != 'asan'
+                or not _asan_no_adverse_prior):
+            raise RuntimeError(
+                'ASAN A4 requires SNORM_EXPERIMENT=ASAN_A0, '
+                'SNORM_INPUT_NORMALIZER=asan, and '
+                'SNORM_ASAN_DEGRADATION=no_adverse_prior'
+            )
+        if (not math.isfinite(_asan_lambda_ahdr_guide)
+                or abs(_asan_lambda_ahdr_guide - 0.05) > 1e-12
+                or not math.isfinite(_asan_ahdr_guide_eta)
+                or abs(_asan_ahdr_guide_eta - 0.10) > 1e-12):
+            raise RuntimeError(
+                'ASAN A4 requires lambda_ahdr_guide=0.05 and eta=0.10'
+            )
+        if (int(os.environ.get('SNORM_STEPS', '6')) != 6
+                or abs(float(os.environ.get(
+                    'SNORM_RES_W', '0.6')) - 0.6) > 1e-12
+                or os.environ.get('SNORM_STEP6_SRC', '5') != '5'
+                or abs(float(os.environ.get(
+                    'SNORM_EMA', '0.85')) - 0.85) > 1e-12
+                or os.environ.get('SNORM_ABLATION', 'full') != 'full'):
+            raise RuntimeError(
+                'ASAN A4 requires fixed Official E2 full Step6 settings'
+            )
+        if abs(float(os.environ.get(
+                'SNORM_ASAN_LR', '5e-5')) - 5e-5) > 1e-12:
+            raise RuntimeError('ASAN A4 requires SNORM_ASAN_LR=5e-5')
+        if int(det_cfg.SOLVER.EPOCHS) != 2:
+            raise RuntimeError('ASAN A4 requires SOLVER.EPOCHS=2')
+        if int(det_cfg.SOLVER.BATCH_SIZE) != 2:
+            raise RuntimeError(
+                'ASAN A4 requires per-rank SOLVER.BATCH_SIZE=2'
+            )
+        print('ASAN A4 Source-only AHDR Residual Guidance active')
+        print('[ASAN A4] source_only=True')
+        print('[ASAN A4] target_loader=None')
+        print('[ASAN A4] degradation=no_adverse_prior')
+        print('[ASAN A4] teacher=legacy formal AHDR fixed Step6')
+        print('[ASAN A4] teacher_ASAN=BYPASSED')
+        print('[ASAN A4] eta=0.10')
+        print('[ASAN A4] lambda_ahdr_guide=0.05')
+        print('[ASAN A4] detector trainable params=0')
+        print('[ASAN A4] AHDR trainable params=0')
     _asan_lambda_feat = 0.05
     _asan_object_weight = 1.0
     _asan_background_weight = 0.1
@@ -4099,10 +4349,10 @@ def main(det_cfg, args):
         else:
             target_loader = build_data_loaders(det_cfg.DATASETS.TARGETS, transforms=det_cfg.INPUT.TRANSFORMS_TRAIN, is_train=True, distributed=args.distributed,
                                            batch_size=det_cfg.SOLVER.BATCH_SIZE, num_workers=0, shuffle=True)
-        if ((_asan_feature_consistency or _asan_ahdr_det)
+        if ((_asan_feature_consistency or _asan_ahdr_det or _asan_a4)
                 and target_loader is not None):
             raise RuntimeError(
-                'ASAN A1/A2/A3 source-only protocol requires '
+                'ASAN A1/A2/A3/A4 source-only protocol requires '
                 'target_loader=None'
             )
         if os.environ.get('SNORM_EXPERIMENT', 'E0') in ('B1', 'B2', 'C1', 'C2', 'C3', 'C3V2'):
@@ -4926,6 +5176,9 @@ def main(det_cfg, args):
             _asan_prior_work_dir = os.path.abspath(
                 './debug/city_2_foggy/'
                 + (
+                    'ASAN_A4_AHDRResidual_sourceonly_ddp3'
+                    if _asan_a4
+                    else (
                     'ASAN_A3_AHDRAwareDet_sourceonly_ddp3'
                     if _asan_ahdr_det
                     else (
@@ -4941,9 +5194,13 @@ def main(det_cfg, args):
                         )
                     )
                     )
+                    )
                 )
             )
             _asan_prior_label = (
+                'A4-AHDRResidual'
+                if _asan_a4
+                else (
                 'A3-AHDRAwareDet'
                 if _asan_ahdr_det
                 else (
@@ -4956,6 +5213,7 @@ def main(det_cfg, args):
                         'NoAdversePrior'
                         if _asan_no_adverse_prior else 'NoLowLight'
                     )
+                )
                 )
                 )
             )
@@ -5372,11 +5630,14 @@ def main(det_cfg, args):
                       'SNORM_ASAN_LR', str(_base_lr)
                   ))
                   print('[ASAN A0] ASAN trainable parameters:', _asan_count)
-                  if _asan_feature_consistency or _asan_ahdr_det:
+                  if (_asan_feature_consistency or _asan_ahdr_det
+                          or _asan_a4):
                       print(
                           '[ASAN {}] ASAN trainable params=1713'.format(
-                              'A3' if _asan_ahdr_det else (
-                                  'A2' if _asan_object_aware_feat else 'A1'
+                              'A4' if _asan_a4 else (
+                                  'A3' if _asan_ahdr_det else (
+                                      'A2' if _asan_object_aware_feat else 'A1'
+                                  )
                               )
                           )
                       )

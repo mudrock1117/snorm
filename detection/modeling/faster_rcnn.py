@@ -305,6 +305,129 @@ class FasterRCNN(nn.Module):
                         'SNORM_ASAN_AHDR_DET_SUPERVISION', '0'
                     ) == '1'
                 )
+                _asan_ahdr_guide = (
+                    os.environ.get(
+                        'SNORM_ASAN_AHDR_RESIDUAL_GUIDANCE', '0'
+                    ) == '1'
+                )
+                if _asan_ahdr_guide:
+                    _clean_rgb = asan_stats.pop('_a4_clean_rgb', None)
+                    _degraded_rgb = asan_stats.pop('_a4_degraded_rgb', None)
+                    _restored_rgb = asan_stats.pop('_a4_restored_rgb', None)
+                    asan_stats.pop('_feature_clean_input', None)
+                    asan_stats.pop('_feature_restored_input', None)
+                    if (_clean_rgb is None or _degraded_rgb is None
+                            or _restored_rgb is None):
+                        raise RuntimeError('ASAN A4 RGB tensors are missing')
+                    if (tuple(_clean_rgb.shape) != tuple(_degraded_rgb.shape)
+                            or tuple(_clean_rgb.shape)
+                            != tuple(_restored_rgb.shape)):
+                        raise RuntimeError('ASAN A4 RGB shape mismatch')
+                    _teacher_module = self.teacher.proj_norm
+                    _buffers_before = {
+                        name: value.detach().clone()
+                        for name, value in _teacher_module.named_buffers()
+                        if not name.startswith('asan.')
+                    }
+                    _memory_index_before = getattr(
+                        _teacher_module, 'memory_index', None
+                    )
+                    for _submodule in _teacher_module.modules():
+                        if isinstance(
+                                _submodule,
+                                torch.nn.modules.batchnorm._BatchNorm):
+                            _submodule.eval()
+                    _teacher_input = _teacher_module.norm_forward(_clean_rgb)
+                    with torch.no_grad():
+                        _teacher_output, _ = self.teacher.dist_prog(
+                            _teacher_input, targets_, stride=8,
+                            domain='source', moe_mode=7,
+                            force_eval_render=True,
+                            a4_legacy_teacher=True,
+                        )
+                        _teacher_rgb = _teacher_module.norm_back(
+                            _teacher_output
+                        )
+                        _teacher_residual = (
+                            _teacher_rgb - _clean_rgb
+                        ).detach()
+                    if tuple(_teacher_rgb.shape) != tuple(_clean_rgb.shape):
+                        raise RuntimeError(
+                            'ASAN A4 teacher/source shape mismatch'
+                        )
+                    _a4_tensors = (
+                        _clean_rgb, _degraded_rgb, _restored_rgb,
+                        _teacher_rgb, _teacher_residual,
+                    )
+                    if any(not bool(torch.isfinite(t).all().item())
+                           for t in _a4_tensors):
+                        raise RuntimeError(
+                            'ASAN A4 produced non-finite RGB tensors'
+                        )
+                    _source_min = float(_clean_rgb.min().item())
+                    _source_max = float(_clean_rgb.max().item())
+                    _teacher_min = float(_teacher_rgb.min().item())
+                    _teacher_max = float(_teacher_rgb.max().item())
+                    if (_source_min < -1e-4 or _source_max > 1.0001
+                            or _teacher_min < -0.25
+                            or _teacher_max > 1.25):
+                        raise RuntimeError(
+                            'ASAN A4 unreasonable RGB range'
+                        )
+                    _buffers_after = dict(_teacher_module.named_buffers())
+                    _state_unchanged = all(
+                        torch.equal(value, _buffers_after[name].detach())
+                        for name, value in _buffers_before.items()
+                    ) and getattr(
+                        _teacher_module, 'memory_index', None
+                    ) == _memory_index_before
+                    if not _state_unchanged:
+                        raise RuntimeError(
+                            'ASAN A4 teacher persistent state changed'
+                        )
+                    _asan_residual = _restored_rgb - _degraded_rgb
+                    _eta = float(os.environ.get(
+                        'SNORM_ASAN_AHDR_GUIDE_ETA', '0.10'
+                    ))
+                    _lambda_guide = float(os.environ.get(
+                        'SNORM_ASAN_LAMBDA_AHDR_GUIDE', '0.05'
+                    ))
+                    _loss_guide = F.l1_loss(
+                        _asan_residual, _eta * _teacher_residual
+                    )
+                    _weighted_guide = _lambda_guide * _loss_guide
+                    _loss_a0 = asan_losses['asan_total']
+                    _loss_total = _loss_a0 + _weighted_guide
+                    asan_losses['asan_total'] = _loss_total
+                    asan_stats['loss_a0'] = _loss_a0
+                    asan_stats['loss_total'] = _loss_total
+                    asan_stats['loss_ahdr_guide'] = _loss_guide
+                    asan_stats['weighted_ahdr_guide'] = _weighted_guide
+                    asan_stats['teacher_residual_abs_mean'] = (
+                        _teacher_residual.abs().mean()
+                    )
+                    asan_stats['asan_residual_abs_mean'] = (
+                        _asan_residual.abs().mean()
+                    )
+                    asan_stats['teacher_requires_grad'] = bool(
+                        _teacher_output.requires_grad
+                        or _teacher_residual.requires_grad
+                    )
+                    asan_stats['teacher_state_unchanged'] = _state_unchanged
+                    asan_stats['a4_source_shape'] = tuple(_clean_rgb.shape)
+                    asan_stats['a4_teacher_shape'] = tuple(_teacher_rgb.shape)
+                    asan_stats['a4_source_range'] = (_source_min, _source_max)
+                    asan_stats['a4_teacher_range'] = (
+                        _teacher_min, _teacher_max
+                    )
+                    if float(
+                            asan_stats[
+                                'teacher_residual_abs_mean'
+                            ].item()) <= 1e-8:
+                        raise RuntimeError(
+                            'ASAN A4 teacher residual is unexpectedly zero'
+                        )
+                    del _teacher_output
                 if _asan_ahdr_det:
                     _a3_grad_checkpoint = (
                         os.environ.get(

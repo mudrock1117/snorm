@@ -2086,7 +2086,7 @@ class ModuleSet(nn.Module):
             
         return outputs
     
-    def dist_prog(self, x, targets, stride=8, use_dbiase=False, domain='source', use_moe=False, use_moe_fusion=False, moe_mode=0, moe_mark=0, force_eval_render=False, d1_det_checkpoint=False, cdfkd_joint_checkpoint=False, pre_normalized_input=False, a3_grad_checkpoint=False):
+    def dist_prog(self, x, targets, stride=8, use_dbiase=False, domain='source', use_moe=False, use_moe_fusion=False, moe_mode=0, moe_mark=0, force_eval_render=False, d1_det_checkpoint=False, cdfkd_joint_checkpoint=False, pre_normalized_input=False, a3_grad_checkpoint=False, a4_legacy_teacher=False):
         if self.cfg.MODEL.MODE.PJOTYPE == 'BN':
             _empty = {
                 'feature_dict': [],
@@ -2119,6 +2119,7 @@ class ModuleSet(nn.Module):
                 cdfkd_joint_checkpoint=cdfkd_joint_checkpoint,
                 pre_normalized_input=pre_normalized_input,
                 a3_grad_checkpoint=a3_grad_checkpoint,
+                a4_legacy_teacher=a4_legacy_teacher,
             )
             if self.detection_benefit_enabled:
                 required = ('selective_base', 'selective_legacy')
