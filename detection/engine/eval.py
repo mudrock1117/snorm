@@ -1,5 +1,6 @@
 import csv
 import hashlib
+import json
 import os
 import pickle
 import random
@@ -12,6 +13,7 @@ from PIL import Image
 import pycocotools.mask as mask_util
 
 from detection import utils
+from detection.engine import error_audit
 from detection.data.evaluations import coco_evaluation, voc_evaluation
 from detection.data.transforms import de_normalize
 from detection.layers.mask_ops import paste_masks_in_image
@@ -846,10 +848,13 @@ def run_asan_alpha_oracle_audit(model, data_loader, device, output_dir):
 def evaluation(model, data_loaders, device, types=('coco',), output_dir='./evaluations/', iteration=None, viz=False):
     if not isinstance(data_loaders, (list, tuple)):
         data_loaders = (data_loaders,)
+    _structured_error_audit = error_audit.enabled()
     if is_main_process():
         for root, dirs, files in os.walk(output_dir):
             for d in dirs:
-                if d == 'error_analysis':
+                if (d == 'error_analysis'
+                        or (_structured_error_audit
+                            and d == 'error_analysis_structured')):
                     import shutil
                     shutil.rmtree(
                         os.path.join(root, d), ignore_errors=True
@@ -857,6 +862,7 @@ def evaluation(model, data_loaders, device, types=('coco',), output_dir='./evalu
     if get_world_size() > 1:
         dist.barrier()
     results = dict()
+    _structured_summaries = {}
     for data_loader in data_loaders:
         dataset = data_loader.dataset
         _output_dir = os.path.join(
@@ -868,6 +874,21 @@ def evaluation(model, data_loaders, device, types=('coco',), output_dir='./evalu
             dist.barrier()
         result = do_evaluation(model, data_loader, device, types=types, output_dir=_output_dir, iteration=iteration, viz=viz)
         results[dataset.dataset_name] = result
+        if _structured_error_audit and is_main_process():
+            _summary_path = os.path.join(
+                _output_dir, 'error_analysis_structured', 'summary.json'
+            )
+            with open(_summary_path, 'r') as _summary_stream:
+                _summary = json.load(_summary_stream)
+            _dataset_key = str(dataset.dataset_name).lower()
+            if 'fog' in _dataset_key:
+                _structured_summaries['fog'] = _summary
+            if 'night' in _dataset_key:
+                _structured_summaries['night'] = _summary
+    if _structured_error_audit and is_main_process():
+        error_audit.write_fog_night_comparison(
+            output_dir, _structured_summaries
+        )
     return results
 
 
@@ -922,6 +943,7 @@ def do_evaluation(model, data_loader, device, types, output_dir, iteration=None,
     has_mask = False
     error_counts = {'saved': 0}
     MAX_ERROR_IMAGES = 5
+    _structured_error_audit = error_audit.enabled()
     
     _debug_det = os.environ.get('SNORM_DEBUG_DET', '0') == '1'
     _debug_det_dir = os.environ.get('SNORM_DEBUG_DET_DIR', './debug_dets')
@@ -951,7 +973,7 @@ def do_evaluation(model, data_loader, device, types, output_dir, iteration=None,
         pred_boxes_raw = boxes.clone()
         pred_labels_raw = labels.clone()
 
-        if is_main_process():
+        if is_main_process() and not _structured_error_audit:
             pred_boxes_np = pred_boxes_raw.cpu().numpy()
             pred_labels_np = pred_labels_raw.cpu().numpy()
             pred_scores_np = scores.cpu().numpy()
@@ -1063,6 +1085,8 @@ def do_evaluation(model, data_loader, device, types, output_dir, iteration=None,
     if 'voc' in types:
         result = voc_evaluation(dataset, predictions, output_dir, iteration=iteration, use_07_metric=False)
         results.update(result)
+    if _structured_error_audit:
+        error_audit.run(dataset, predictions, output_dir)
     
     if _debug_det and is_main_process():
         import pickle as _pickle
