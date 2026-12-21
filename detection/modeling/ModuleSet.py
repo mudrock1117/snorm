@@ -495,6 +495,63 @@ class ModuleSet(nn.Module):
         #x = self.backbone_2n(x)
         return x
 
+    def forward_a5_detector_refinement(
+            self, images, img_metas, targets,
+            results_parameters=None, test_exm=0):
+        if (os.environ.get('SNORM_EXPERIMENT', 'E0')
+                != 'ASAN_A5_DET_REFINE' or not self.training):
+            raise RuntimeError(
+                'A5 detector refinement is training-only and requires '
+                'SNORM_EXPERIMENT=ASAN_A5_DET_REFINE'
+            )
+        if self.proj_norm._input_normalizer != 'asan':
+            raise RuntimeError('A5 requires the ASAN input normalizer')
+        if self.proj_norm.asan is None:
+            raise RuntimeError('A5 requires a loaded ASAN module')
+
+        # Frozen representation path: formal inference ASAN followed by the
+        # existing fixed-Step6 SNorm/AHDR implementation.  Detector heads are
+        # intentionally outside this no_grad boundary.
+        with torch.no_grad():
+            transformed, _ = self.dist_prog(
+                images.detach(), targets, stride=8, domain='source',
+                moe_mode=7, force_eval_render=True,
+            )
+            transformed = transformed.detach()
+            clean_features = self.back_norm_wo_snorm(images.detach()).detach()
+            transformed_features = self.back_norm_wo_snorm(
+                transformed
+            ).detach()
+
+        clean_proposals, clean_rpn_losses, _, _ = self.rpn_norm(
+            images, clean_features, img_metas, targets
+        )
+        _, clean_box_losses, _, _, _, _, _, _, _ = self.box_head_norm(
+            clean_features, clean_proposals, img_metas, targets,
+            results_parameters=results_parameters, test_exm=test_exm,
+        )
+        transformed_proposals, transformed_rpn_losses, _, _ = self.rpn_norm(
+            images, transformed_features, img_metas, targets
+        )
+        _, transformed_box_losses, _, _, _, _, _, _, _ = (
+            self.box_head_norm(
+                transformed_features, transformed_proposals,
+                img_metas, targets,
+                results_parameters=results_parameters, test_exm=test_exm,
+            )
+        )
+        return {
+            'clean_rpn_losses': clean_rpn_losses,
+            'clean_box_losses': clean_box_losses,
+            'transformed_rpn_losses': transformed_rpn_losses,
+            'transformed_box_losses': transformed_box_losses,
+            'transformed_requires_grad': transformed.requires_grad,
+            'clean_features_requires_grad': clean_features.requires_grad,
+            'transformed_features_requires_grad': (
+                transformed_features.requires_grad
+            ),
+        }
+
     def _forward_trained_norm_detector(
             self, images, detector_input, img_metas, targets,
             results_parameters=None, test_exm=0):

@@ -279,6 +279,66 @@ class FasterRCNN(nn.Module):
             self.use_moe_test = use_moe
             self.use_moe_fusion_test = use_moe_fusion
 
+            ########A5 source-only final-representation detector refinement########
+            if mode_training == 19:
+                if (os.environ.get('SNORM_EXPERIMENT', 'E0')
+                        != 'ASAN_A5_DET_REFINE'):
+                    raise RuntimeError(
+                        'mode_training=19 requires ASAN_A5_DET_REFINE'
+                    )
+                a5 = self.teacher.forward_a5_detector_refinement(
+                    tc_images, img_metas, targets_,
+                    results_parameters=results_parameters,
+                )
+                clean_rpn = sum(a5['clean_rpn_losses'].values())
+                clean_roi = sum(a5['clean_box_losses'].values())
+                transformed_rpn = sum(
+                    a5['transformed_rpn_losses'].values()
+                )
+                transformed_roi = sum(
+                    a5['transformed_box_losses'].values()
+                )
+                loss_clean = clean_rpn + clean_roi
+                loss_transformed = transformed_rpn + transformed_roi
+                loss_total = loss_clean + loss_transformed
+                loss_dict['a5_total'] = loss_total
+                outputs['a5'] = {
+                    'loss_clean': loss_clean.detach(),
+                    'loss_transformed': loss_transformed.detach(),
+                    'loss_total': loss_total.detach(),
+                    'clean_rpn': clean_rpn.detach(),
+                    'clean_roi': clean_roi.detach(),
+                    'transformed_rpn': transformed_rpn.detach(),
+                    'transformed_roi': transformed_roi.detach(),
+                    'clean_rpn_components': {
+                        key: value.detach()
+                        for key, value in a5[
+                            'clean_rpn_losses'].items()
+                    },
+                    'clean_roi_components': {
+                        key: value.detach()
+                        for key, value in a5[
+                            'clean_box_losses'].items()
+                    },
+                    'transformed_rpn_components': {
+                        key: value.detach()
+                        for key, value in a5[
+                            'transformed_rpn_losses'].items()
+                    },
+                    'transformed_roi_components': {
+                        key: value.detach()
+                        for key, value in a5[
+                            'transformed_box_losses'].items()
+                    },
+                    'transformed_requires_grad': a5[
+                        'transformed_requires_grad'],
+                    'clean_features_requires_grad': a5[
+                        'clean_features_requires_grad'],
+                    'transformed_features_requires_grad': a5[
+                        'transformed_features_requires_grad'],
+                }
+                return loss_dict, outputs
+
             ########ASAN A0 source-only restoration training########
             if mode_training == 18:
                 if os.environ.get('SNORM_EXPERIMENT', 'E0') != 'ASAN_A0':

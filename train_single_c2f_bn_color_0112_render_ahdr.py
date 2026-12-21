@@ -514,6 +514,7 @@ def convert_sync_batchnorm(model):
 
 def set_d1_frozen_detector_bn_eval(model):
     _experiment = os.environ.get('SNORM_EXPERIMENT', 'E0')
+    _a5 = _experiment == 'ASAN_A5_DET_REFINE'
     _asan_a1 = (
         _experiment == 'ASAN_A0'
         and os.environ.get(
@@ -533,22 +534,34 @@ def set_d1_frozen_detector_bn_eval(model):
         ) == '1'
     )
     if (_experiment not in ('D1', 'D2', 'D3', 'CDFKD')
-            and not _asan_a1 and not _asan_a3 and not _asan_a4):
+            and not _asan_a1 and not _asan_a3 and not _asan_a4
+            and not _a5):
         return 0
 
     model_inner = model.module if hasattr(model, 'module') else model
     teacher = model_inner.teacher
-    frozen_detector_modules = (
-        teacher.backbone_0,
-        teacher.backbone_1,
-        teacher.backbone_2,
-        teacher.backbone_3,
-        teacher.rpn_norm,
-        teacher.box_head_norm,
-        teacher.rpn_eval,
-        teacher.box_head_eval,
-    ) + ((teacher.proj_norm.render_net,)
-         if (_asan_a3 or _asan_a4) else ())
+    if _a5:
+        frozen_detector_modules = (
+            teacher.backbone_0,
+            teacher.backbone_1,
+            teacher.backbone_2,
+            teacher.backbone_3,
+            teacher.proj_norm,
+            teacher.rpn_eval,
+            teacher.box_head_eval,
+        )
+    else:
+        frozen_detector_modules = (
+            teacher.backbone_0,
+            teacher.backbone_1,
+            teacher.backbone_2,
+            teacher.backbone_3,
+            teacher.rpn_norm,
+            teacher.box_head_norm,
+            teacher.rpn_eval,
+            teacher.box_head_eval,
+        ) + ((teacher.proj_norm.render_net,)
+             if (_asan_a3 or _asan_a4) else ())
     batch_norm_types = (
         nn.BatchNorm1d, nn.BatchNorm2d, nn.BatchNorm3d,
         nn.SyncBatchNorm,
@@ -566,9 +579,11 @@ def set_d1_frozen_detector_bn_eval(model):
         raise RuntimeError(
             '[{}] frozen detector/AHDR BatchNorm/SyncBatchNorm remained '
             'in train mode'.format(
-                'ASAN A4' if _asan_a4 else (
+                'A5' if _a5 else (
+                    'ASAN A4' if _asan_a4 else (
                     'ASAN A3' if _asan_a3 else (
                         'ASAN A1' if _asan_a1 else 'D1'
+                    )
                     )
                 )
             )
@@ -615,6 +630,7 @@ a3_controller=None):
     asan_a1_gradient_checked = False
     asan_a3_gradient_checked = False
     asan_a4_gradient_checked = False
+    a5_gradient_checked = False
     
     model_det.train()
     set_d1_frozen_detector_bn_eval(model_det)
@@ -698,7 +714,118 @@ a3_controller=None):
                 torch.cuda.empty_cache()
             else:
                 _exp_loop = os.environ.get('SNORM_EXPERIMENT', 'E0')
-                if _exp_loop == 'ASAN_A0':
+                if _exp_loop == 'ASAN_A5_DET_REFINE':
+                    loss_dict_a5, outputs_a5 = model_det(
+                        images, img_metas, s_targets,
+                        mode_training=19, step_iter=global_step,
+                        is_update=False,
+                    )
+                    if (set(loss_dict_a5.keys()) != {'a5_total'}
+                            or outputs_a5 is None
+                            or 'a5' not in outputs_a5):
+                        raise RuntimeError(
+                            '[A5] forward contract violation'
+                        )
+                    _a5_stats = outputs_a5['a5']
+                    _a5_total = loss_dict_a5['a5_total']
+                    if (not _a5_total.requires_grad
+                            or not bool(torch.isfinite(_a5_total).item())):
+                        raise RuntimeError('[A5] invalid total loss')
+                    if (_a5_stats['transformed_requires_grad']
+                            or _a5_stats['clean_features_requires_grad']
+                            or _a5_stats[
+                                'transformed_features_requires_grad']):
+                        raise RuntimeError(
+                            '[A5] frozen representation graph was retained'
+                        )
+                    _a5_total.backward()
+                    if not a5_gradient_checked:
+                        _a5_inner = (
+                            model_det.module
+                            if hasattr(model_det, 'module') else model_det
+                        )
+                        _a5_teacher = _a5_inner.teacher
+                        _a5_asan_grad = _parameter_grad_norm(
+                            _a5_teacher.proj_norm.asan.parameters()
+                        )
+                        _a5_ahdr_grad = _parameter_grad_norm(
+                            _a5_teacher.proj_norm.render_net.parameters()
+                        )
+                        _a5_backbone_grad = _parameter_grad_norm(
+                            itertools.chain(
+                                _a5_teacher.backbone_0.parameters(),
+                                _a5_teacher.backbone_1.parameters(),
+                                _a5_teacher.backbone_2.parameters(),
+                                _a5_teacher.backbone_3.parameters(),
+                            )
+                        )
+                        _a5_rpn_grad = _parameter_grad_norm(
+                            _a5_teacher.rpn_norm.parameters()
+                        )
+                        _a5_roi_grad = _parameter_grad_norm(
+                            _a5_teacher.box_head_norm.parameters()
+                        )
+                        if (_a5_asan_grad != 0.0
+                                or _a5_ahdr_grad != 0.0
+                                or _a5_backbone_grad != 0.0):
+                            raise RuntimeError(
+                                '[A5] frozen module received gradient'
+                            )
+                        if (_a5_rpn_grad <= 0.0 or _a5_roi_grad <= 0.0):
+                            raise RuntimeError(
+                                '[A5] RPN/ROI did not receive gradient'
+                            )
+                        if dist_utils.is_main_process():
+                            print(
+                                '[A5 GRAD AUDIT] ASAN grad=0 '
+                                'AHDR grad=0 backbone grad=0 '
+                                'RPN grad={:.6e} ROI grad={:.6e} PASS'
+                                .format(_a5_rpn_grad, _a5_roi_grad),
+                                flush=True,
+                            )
+                        a5_gradient_checked = True
+                    metric_logger.update(a5_total=_a5_total)
+                    if (dist_utils.is_main_process()
+                            and global_step % max(1, print_freq) == 0):
+                        print(
+                            '[A5] step={} loss_clean={:.6f} '
+                            'loss_transformed={:.6f} loss_total={:.6f} '
+                            'clean_rpn={:.6f} clean_roi={:.6f} '
+                            'trans_rpn={:.6f} trans_roi={:.6f} '
+                            'clean_rpn_components={} '
+                            'clean_roi_components={} '
+                            'trans_rpn_components={} '
+                            'trans_roi_components={}'.format(
+                                global_step,
+                                float(_a5_stats[
+                                    'loss_clean'].item()),
+                                float(_a5_stats[
+                                    'loss_transformed'].item()),
+                                float(_a5_stats['loss_total'].item()),
+                                float(_a5_stats['clean_rpn'].item()),
+                                float(_a5_stats['clean_roi'].item()),
+                                float(_a5_stats[
+                                    'transformed_rpn'].item()),
+                                float(_a5_stats[
+                                    'transformed_roi'].item()),
+                                dict((key, float(value.item()))
+                                     for key, value in _a5_stats[
+                                         'clean_rpn_components'].items()),
+                                dict((key, float(value.item()))
+                                     for key, value in _a5_stats[
+                                         'clean_roi_components'].items()),
+                                dict((key, float(value.item()))
+                                     for key, value in _a5_stats[
+                                         'transformed_rpn_components'].items()),
+                                dict((key, float(value.item()))
+                                     for key, value in _a5_stats[
+                                         'transformed_roi_components'].items()),
+                            ),
+                            flush=True,
+                        )
+                    del _a5_total, loss_dict_a5, outputs_a5, _a5_stats
+                    torch.cuda.empty_cache()
+                elif _exp_loop == 'ASAN_A0':
                     loss_dict_as, outputs_as = model_det(
                         images, img_metas, s_targets,
                         mode_training=18, step_iter=global_step,
@@ -2531,8 +2658,8 @@ a3_controller=None):
         )
         _is_d1 = _protected_ddp_exp in ('D1', 'D2', 'D3')
 
-        if _protected_ddp_exp == 'ASAN_A0':
-            # Strict SDG: target-domain metrics cannot influence A0 training.
+        if _protected_ddp_exp in ('ASAN_A0', 'ASAN_A5_DET_REFINE'):
+            # Strict SDG: target-domain metrics cannot influence A0/A5 training.
             _should_evaluate = False
         elif _protected_ddp_exp == 'CDFKD':
             _should_evaluate = (
@@ -2643,7 +2770,8 @@ a3_controller=None):
     for name, m in model_inner.named_modules():
         if type(m).__name__ == 'SNorm':
             snorm_modules.append((name, m))
-    _a3_active = os.environ.get('SNORM_EXPERIMENT', 'E0') in ('A3', 'A4', 'B1', 'B2')
+    _a3_active = os.environ.get('SNORM_EXPERIMENT', 'E0') in (
+        'A3', 'A4', 'B1', 'B2', 'ASAN_A5_DET_REFINE')
     for name, m in snorm_modules:
         if _a3_active:
             continue
@@ -2665,7 +2793,7 @@ a3_controller=None):
         else:
             model_det.teacher.proj_norm.compute_norm_parameters(device=device)
     elif _a3_active:
-        print('[A3/A4/B1/B2] proj_norm frozen: skipped epoch state clipping/reset/compute_norm_parameters')
+        print('[A3/A4/B1/B2/A5] proj_norm frozen: skipped epoch state clipping/reset/compute_norm_parameters')
 
     if os.environ.get('SNORM_EXPERIMENT', 'E0') == 'ASAN_A0':
         _asan_epoch_degradation = os.environ.get(
@@ -3922,7 +4050,9 @@ def main(det_cfg, args):
         )
 
     _asan_a0 = _experiment_name == 'ASAN_A0'
+    _a5 = _experiment_name == 'ASAN_A5_DET_REFINE'
     _asan_a0_training = _asan_a0 and not args.test_only
+    _a5_training = _a5 and not args.test_only
     _asan_degradation_mode = os.environ.get(
         'SNORM_ASAN_DEGRADATION', 'mixed'
     ).strip().lower()
@@ -3960,10 +4090,10 @@ def main(det_cfg, args):
             '[ASAN A0-NoLowLight] lowlight operation prohibited'
         )
     if _asan_no_adverse_prior:
-        if not _asan_a0:
+        if not (_asan_a0 or _a5):
             raise RuntimeError(
-                'no_adverse_prior is only valid with '
-                'SNORM_EXPERIMENT=ASAN_A0'
+                'no_adverse_prior is only valid with ASAN_A0 or '
+                'ASAN_A5_DET_REFINE'
             )
         if (_asan_a0_training
                 and os.environ.get('SNORM_ASAN_CHECKPOINT', '').strip()):
@@ -4258,16 +4388,107 @@ def main(det_cfg, args):
             print('[ASAN A1] detector frozen=True')
             print('[ASAN A1] AHDR frozen=True')
             print('[ASAN A1] target_loader=None')
-    if _asan_a0 or _input_normalizer == 'asan':
+    if _a5:
+        if args.test_only:
+            raise RuntimeError(
+                'ASAN_A5_DET_REFINE is training-only; evaluate its '
+                'checkpoint with SNORM_EXPERIMENT=ASAN_A0'
+            )
+        if _input_normalizer != 'asan':
+            raise RuntimeError('A5 requires SNORM_INPUT_NORMALIZER=asan')
+        if _asan_degradation_mode != 'no_adverse_prior':
+            raise RuntimeError(
+                'A5 requires SNORM_ASAN_DEGRADATION=no_adverse_prior'
+            )
+        if list(det_cfg.DATASETS.TRAINS) != ['bdd_daytime_clear_train']:
+            raise RuntimeError(
+                'A5 requires only bdd_daytime_clear_train; got %s'
+                % list(det_cfg.DATASETS.TRAINS)
+            )
+        if not os.environ.get('SNORM_ASAN_CHECKPOINT', '').strip():
+            raise RuntimeError('A5 requires SNORM_ASAN_CHECKPOINT')
+        if (int(os.environ.get('SNORM_STEPS', '6')) != 6
+                or abs(float(os.environ.get(
+                    'SNORM_RES_W', '0.6')) - 0.6) > 1e-12
+                or os.environ.get('SNORM_STEP6_SRC', '5') != '5'
+                or abs(float(os.environ.get(
+                    'SNORM_EMA', '0.85')) - 0.85) > 1e-12
+                or os.environ.get('SNORM_ABLATION', 'full') != 'full'):
+            raise RuntimeError(
+                'A5 requires fixed formal ASAN/AHDR Step6 settings'
+            )
+        _a5_conflicts = []
+        for _name in (
+                'SNORM_ASAN_FEATURE_CONSISTENCY',
+                'SNORM_ASAN_OBJECT_AWARE_FEAT',
+                'SNORM_ASAN_AHDR_DET_SUPERVISION',
+                'SNORM_ASAN_AHDR_RESIDUAL_GUIDANCE'):
+            if os.environ.get(_name, '0') != '0':
+                _a5_conflicts.append(_name)
+        if bool(det_cfg.C1_SOURCE_DIVERSIFICATION.ENABLED):
+            _a5_conflicts.append('C1_SOURCE_DIVERSIFICATION')
+        if bool(det_cfg.SELECTIVE_AHDR.ENABLED):
+            _a5_conflicts.append('SELECTIVE_AHDR')
+        if bool(det_cfg.C2_STRUCTURE_GUIDANCE.ENABLED):
+            _a5_conflicts.append('C2_STRUCTURE_GUIDANCE')
+        if bool(det_cfg.C3_DETECTION_BENEFIT.ENABLED):
+            _a5_conflicts.append('C3_DETECTION_BENEFIT')
+        if bool(det_cfg.C3V2_DETECTION_SEMANTIC_BENEFIT.ENABLED):
+            _a5_conflicts.append('C3V2_DETECTION_SEMANTIC_BENEFIT')
+        if bool(det_cfg.B2_OBJECT_AWARE.ENABLED):
+            _a5_conflicts.append('B2_OBJECT_AWARE')
+        if _adaptive_steps_v1:
+            _a5_conflicts.append('SNORM_ADAPTIVE_STEPS_V1')
+        if _adaptive_steps_v2:
+            _a5_conflicts.append('SNORM_ADAPTIVE_STEPS_V2')
+        if _source_d1_calibration_audit:
+            _a5_conflicts.append('SNORM_SOURCE_D1_CALIBRATION_AUDIT')
+        if _asan_source_step_audit:
+            _a5_conflicts.append('SNORM_ASAN_SOURCE_STEP_AUDIT')
+        if _inference_ablation_steps != 0:
+            _a5_conflicts.append('SNORM_INFERENCE_STEP_ABLATION')
+        if _step6_utility_audit:
+            _a5_conflicts.append('SNORM_STEP6_UTILITY_AUDIT')
+        if _step6_oracle_audit:
+            _a5_conflicts.append('SNORM_STEP6_ORACLE_AUDIT')
+        if _step6_signal_audit:
+            _a5_conflicts.append('SNORM_STEP6_SIGNAL_AUDIT')
+        if _raw_frcnn_eval:
+            _a5_conflicts.append('SNORM_RAW_FRCNN_EVAL')
+        if _detector_only_ablation:
+            _a5_conflicts.append('SNORM_DETECTOR_ONLY_ABLATION')
+        if _asan_only_ablation:
+            _a5_conflicts.append('SNORM_ASAN_ONLY_ABLATION')
+        if _a5_conflicts:
+            raise RuntimeError(
+                'A5 incompatible mechanisms enabled: %s'
+                % _a5_conflicts
+            )
+        if int(det_cfg.SOLVER.EPOCHS) != 1:
+            raise RuntimeError('A5-0 requires SOLVER.EPOCHS=1')
+        _a5_lr = float(os.environ.get('SNORM_A5_LR', '5e-6'))
+        if abs(_a5_lr - 5e-6) > 1e-12:
+            raise RuntimeError('A5-0 requires SNORM_A5_LR=5e-6')
+        if dist_utils.is_main_process():
+            print('[A5 SOURCE-ONLY AUDIT]')
+            print('source dataset = bdd_daytime_clear_train')
+            print('target loader = None')
+            print('Fog used in training = False')
+            print('Night used in training = False')
+            print('[A5] fixed ASAN + formal AHDR Step6')
+            print('[A5] loss = L_clean + L_transformed (1:1)')
+
+    if _asan_a0 or _a5 or _input_normalizer == 'asan':
         _asan_debug_sync = os.environ.get(
             'SNORM_ASAN_DEBUG_SYNC', '0'
         ).strip()
         if _asan_debug_sync not in ('0', '1'):
             raise ValueError('SNORM_ASAN_DEBUG_SYNC must be 0 or 1')
-        if not _asan_a0 or _input_normalizer != 'asan':
+        if (not (_asan_a0 or _a5)
+                or _input_normalizer != 'asan'):
             raise RuntimeError(
-                'ASAN requires SNORM_EXPERIMENT=ASAN_A0 and '
-                'SNORM_INPUT_NORMALIZER=asan'
+                'ASAN input normalization requires ASAN_A0 or '
+                'ASAN_A5_DET_REFINE'
             )
         _asan_conflicts = []
         if _adaptive_steps_v1:
@@ -4344,15 +4565,15 @@ def main(det_cfg, args):
     if not args.test_only:
         train_loader = build_data_loaders(det_cfg.DATASETS.TRAINS, transforms=det_cfg.INPUT.TRANSFORMS_TRAIN, is_train=True, distributed=args.distributed,
                                       batch_size=det_cfg.SOLVER.BATCH_SIZE, num_workers=det_cfg.DATALOADER.NUM_WORKERS, shuffle=False)
-        if _asan_a0_training:
+        if _asan_a0_training or _a5_training:
             target_loader = None
         else:
             target_loader = build_data_loaders(det_cfg.DATASETS.TARGETS, transforms=det_cfg.INPUT.TRANSFORMS_TRAIN, is_train=True, distributed=args.distributed,
                                            batch_size=det_cfg.SOLVER.BATCH_SIZE, num_workers=0, shuffle=True)
-        if ((_asan_feature_consistency or _asan_ahdr_det or _asan_a4)
-                and target_loader is not None):
+        if ((_asan_feature_consistency or _asan_ahdr_det or _asan_a4
+                or _a5_training) and target_loader is not None):
             raise RuntimeError(
-                'ASAN A1/A2/A3/A4 source-only protocol requires '
+                'ASAN A1/A2/A3/A4/A5 source-only protocol requires '
                 'target_loader=None'
             )
         if os.environ.get('SNORM_EXPERIMENT', 'E0') in ('B1', 'B2', 'C1', 'C2', 'C3', 'C3V2'):
@@ -4435,8 +4656,8 @@ def main(det_cfg, args):
             raise RuntimeError(
                 'ASAN alpha oracle target loader construction detected'
             )
-    elif _asan_a0_training:
-        # Strict SDG: never construct Fog/Night loaders during A0 training.
+    elif _asan_a0_training or _a5_training:
+        # Strict SDG: never construct Fog/Night loaders during A0/A5 training.
         test_loaders = []
     else:
         test_loaders = build_data_loaders(
@@ -4575,6 +4796,29 @@ def main(det_cfg, args):
         else:
             configure_b1_trainable_parameters(model_det)
     
+    if (args.distributed
+            and os.environ.get('SNORM_EXPERIMENT', 'E0')
+            == 'ASAN_A5_DET_REFINE'):
+        for _parameter in model_det.parameters():
+            _parameter.requires_grad_(False)
+        for _parameter in model_det.teacher.rpn_norm.parameters():
+            _parameter.requires_grad_(True)
+        for _parameter in model_det.teacher.box_head_norm.parameters():
+            _parameter.requires_grad_(True)
+        _a5_pre_names = [
+            name for name, parameter in model_det.named_parameters()
+            if parameter.requires_grad
+        ]
+        if (not _a5_pre_names or any(
+                not (name.startswith('teacher.rpn_norm.')
+                     or name.startswith('teacher.box_head_norm.'))
+                for name in _a5_pre_names)):
+            raise RuntimeError(
+                '[A5 PRE-DDP] trainable whitelist failed: %s'
+                % _a5_pre_names
+            )
+        print('[A5 PRE-DDP] RPN/ROI-only requires_grad policy applied')
+
     model_without_ddp = model_det
     model_tran_without_ddp = None
     if args.distributed:
@@ -4864,6 +5108,58 @@ def main(det_cfg, args):
                     'backbone_0..3 / rpn_norm / box_head_norm'
                 )
 
+            elif _experiment == 'ASAN_A5_DET_REFINE':
+                _asan_missing = set(
+                    'teacher.proj_norm.asan.' + name
+                    for name in
+                    model_without_ddp.teacher.proj_norm.asan.state_dict().keys()
+                )
+                _allowed_missing = _asan_missing | {
+                    'teacher.proj_norm.d4_adapter.0.weight',
+                    'teacher.proj_norm.d4_adapter.0.bias',
+                    'teacher.proj_norm.d4_adapter.2.weight',
+                    'teacher.proj_norm.d4_adapter.2.bias',
+                }
+                _missing = set(_incompatible.missing_keys)
+                _unexpected = set(_incompatible.unexpected_keys)
+                _a5_required_prefixes = (
+                    'teacher.backbone_0.',
+                    'teacher.backbone_1.',
+                    'teacher.backbone_2.',
+                    'teacher.backbone_3.',
+                    'teacher.rpn_norm.',
+                    'teacher.box_head_norm.',
+                )
+                _a5_missing_groups = [
+                    prefix for prefix in _a5_required_prefixes
+                    if not any(
+                        key.startswith(prefix) for key in _state.keys()
+                    )
+                ]
+                _a5_missing_loaded = [
+                    key for key in _missing
+                    if any(
+                        key.startswith(prefix)
+                        for prefix in _a5_required_prefixes
+                    )
+                ]
+                if (not _missing.issubset(_allowed_missing)
+                        or _unexpected or _a5_missing_groups
+                        or _a5_missing_loaded):
+                    raise RuntimeError(
+                        'A5 R1 base checkpoint incompatibility: '
+                        'missing=%s unexpected=%s missing_groups=%s '
+                        'missing_detector_keys=%s'
+                        % (
+                            sorted(_missing), sorted(_unexpected),
+                            _a5_missing_groups, _a5_missing_loaded,
+                        )
+                    )
+                print(
+                    '[A5 CHECKPOINT] R1 base loaded; ASAN will be loaded '
+                    'strictly from SNORM_ASAN_CHECKPOINT'
+                )
+
             elif _experiment == 'ASAN_A0':
                 _asan_missing = set(
                     'teacher.proj_norm.asan.' + name
@@ -5055,13 +5351,13 @@ def main(det_cfg, args):
                 '[RAW FRCNN EVAL] checkpoint groups verified: '
                 'backbone_0..3 / rpn_eval / box_head_eval'
             )
-        if _asan_a0 and args.test_only:
+        if (_asan_a0 and args.test_only) or _a5_training:
             _asan_checkpoint_path = os.environ.get(
                 'SNORM_ASAN_CHECKPOINT', ''
             ).strip()
             if not _asan_checkpoint_path:
                 raise RuntimeError(
-                    'ASAN_A0 evaluation requires SNORM_ASAN_CHECKPOINT'
+                    'ASAN_A0/A5 requires SNORM_ASAN_CHECKPOINT'
                 )
             if (_asan_only_ablation
                     and os.path.abspath(_asan_checkpoint_path)
@@ -5105,7 +5401,7 @@ def main(det_cfg, args):
                 _asan_state, strict=True
             )
             print(
-                '[ASAN A0 CHECKPOINT] loaded ASAN-only parameters from %s'
+                '[ASAN CHECKPOINT] loaded ASAN-only parameters from %s'
                 % _asan_checkpoint_path
             )
             if _asan_only_ablation and dist_utils.is_main_process():
@@ -5139,15 +5435,20 @@ def main(det_cfg, args):
             raise RuntimeError(
                 'SNORM_DETECTOR_ONLY_ABLATION requires the R1 checkpoint'
             )
-        if _asan_a0:
+        if _asan_a0 or _a5:
             raise RuntimeError(
-                'ASAN_A0 requires the base R1 checkpoint via --resume'
+                'ASAN_A0/A5 requires the base R1 checkpoint via --resume'
             )
         print('WARNING: no pretrained checkpoint; using random initialization')
     
     work_dir = det_cfg.WORK_DIR
     _exp_wd = os.environ.get('SNORM_EXPERIMENT', 'E0')
-    if _exp_wd != 'E0':
+    if _exp_wd == 'ASAN_A5_DET_REFINE':
+        work_dir = os.path.abspath(
+            './debug/city_2_foggy/ASAN_A5_DetRefine_sourceonly'
+        )
+        print('[A5 WORK_DIR] {}'.format(work_dir))
+    if _exp_wd != 'E0' and _exp_wd != 'ASAN_A5_DET_REFINE':
         _work_suffix = 'E2' if _exp_wd in ('A3', 'A4', 'B1', 'B2', 'C1', 'C2', 'C3', 'C3V2') else _exp_wd
         if not (
                 _exp_wd == 'ASAN_A0'
@@ -5594,6 +5895,82 @@ def main(det_cfg, args):
                       [(name, _count(module.parameters()))
                        for name, module in _cdfkd_adapters]
                   )
+                  a3_controller = None
+
+              elif _exp == 'ASAN_A5_DET_REFINE':
+                  for _parameter in model_without_ddp.parameters():
+                      _parameter.requires_grad_(False)
+                  _a5_rpn_parameters = list(
+                      _teacher.rpn_norm.parameters()
+                  )
+                  _a5_roi_parameters = list(
+                      _teacher.box_head_norm.parameters()
+                  )
+                  for _parameter in (
+                          _a5_rpn_parameters + _a5_roi_parameters):
+                      _parameter.requires_grad_(True)
+                  _a5_trainable_names = [
+                      name for name, parameter in
+                      model_without_ddp.named_parameters()
+                      if parameter.requires_grad
+                  ]
+                  _a5_unexpected = [
+                      name for name in _a5_trainable_names
+                      if not (
+                          name.startswith('teacher.rpn_norm.')
+                          or name.startswith('teacher.box_head_norm.'))
+                  ]
+                  if (not _a5_trainable_names or _a5_unexpected):
+                      raise RuntimeError(
+                          '[A5] optimizer whitelist failed: %s'
+                          % _a5_trainable_names
+                      )
+                  _a5_asan_trainable = _count(
+                      parameter for parameter
+                      in _teacher.proj_norm.asan.parameters()
+                      if parameter.requires_grad
+                  )
+                  _a5_ahdr_trainable = _count(
+                      parameter for parameter
+                      in _teacher.proj_norm.render_net.parameters()
+                      if parameter.requires_grad
+                  )
+                  _a5_backbone_trainable = _count(itertools.chain(
+                      (parameter for parameter
+                       in _teacher.backbone_0.parameters()
+                       if parameter.requires_grad),
+                      (parameter for parameter
+                       in _teacher.backbone_1.parameters()
+                       if parameter.requires_grad),
+                      (parameter for parameter
+                       in _teacher.backbone_2.parameters()
+                       if parameter.requires_grad),
+                      (parameter for parameter
+                       in _teacher.backbone_3.parameters()
+                       if parameter.requires_grad),
+                  ))
+                  _a5_rpn_count = _count(_a5_rpn_parameters)
+                  _a5_roi_count = _count(_a5_roi_parameters)
+                  if (_a5_asan_trainable != 0
+                          or _a5_ahdr_trainable != 0
+                          or _a5_backbone_trainable != 0
+                          or _a5_rpn_count <= 0
+                          or _a5_roi_count <= 0):
+                      raise RuntimeError('[A5] parameter audit failed')
+                  _a5_lr = float(os.environ.get('SNORM_A5_LR', '5e-6'))
+                  model_paramters += [{
+                      'params': _a5_rpn_parameters + _a5_roi_parameters,
+                      'lr': _a5_lr,
+                      'name': 'a5_rpn_roi',
+                  }]
+                  if dist_utils.is_main_process():
+                      print('[A5 PARAM AUDIT]')
+                      print('ASAN trainable =', _a5_asan_trainable)
+                      print('AHDR trainable =', _a5_ahdr_trainable)
+                      print('backbone trainable =', _a5_backbone_trainable)
+                      print('RPN trainable =', _a5_rpn_count)
+                      print('ROI trainable =', _a5_roi_count)
+                      print('[A5 OPTIMIZER] LR=5e-6 groups=RPN+ROI')
                   a3_controller = None
 
               elif _exp == 'ASAN_A0':
@@ -6198,11 +6575,22 @@ def main(det_cfg, args):
             return updated
 
         def save_func(filename=None, save_str=None):
+            _save_model_state = model_without_ddp.state_dict()
+            if os.environ.get(
+                    'SNORM_EXPERIMENT', 'E0') == 'ASAN_A5_DET_REFINE':
+                _save_model_state = {
+                    key: value
+                    for key, value in _save_model_state.items()
+                    if not key.startswith('teacher.proj_norm.asan.')
+                }
             state_dict = {
-                'model': model_without_ddp.state_dict(),
-                #'model_tran': model_tran_without_ddp.state_dict(),
+                'model': _save_model_state,
                 'current_epoch': epoch,
             }
+            if os.environ.get(
+                    'SNORM_EXPERIMENT', 'E0') == 'ASAN_A5_DET_REFINE':
+                state_dict['a5_detector_refinement'] = True
+                state_dict['asan_checkpoint_external'] = True
             filename = filename if filename else 'model_epoch_{:02d}.pth'.format(epoch)
             save_path = os.path.join(work_dir, filename)
             dist_utils.save_on_master(state_dict, save_path)
@@ -6226,14 +6614,17 @@ def main(det_cfg, args):
         #if epoch> 0 and epoch % 4 ==0:
         if (epoch > -1
                 and os.environ.get('SNORM_EXPERIMENT', 'E0')
-                not in ('D1', 'CDFKD', 'ASAN_A0')):
+                not in ('D1', 'CDFKD', 'ASAN_A0',
+                        'ASAN_A5_DET_REFINE')):
             updated = test_func()
             if updated:
                 save_func('best.pth', 'sum_mAP: {:.4f} (foggy: {:.4f}, night: {:.4f})'.format(best_mAP, current_foggy_mAP, current_night_mAP))
             print('Best sum mAP: {:.4f} (foggy: {:.4f}, night: {:.4f})'.format(best_mAP, current_foggy_mAP, current_night_mAP))
             
         # ASAN_A0 selection is source-only: fixed epoch, never target mAP.
-        if os.environ.get('SNORM_EXPERIMENT', 'E0') == 'ASAN_A0':
+        if os.environ.get('SNORM_EXPERIMENT', 'E0') == 'ASAN_A5_DET_REFINE':
+            save_func('a5_epoch_01.pth')
+        elif os.environ.get('SNORM_EXPERIMENT', 'E0') == 'ASAN_A0':
             save_func('asan_epoch_{:02d}.pth'.format(epoch))
             _asan_fixed_steps = int(os.environ.get(
                 'SNORM_ASAN_MAX_TRAIN_STEPS', '0'

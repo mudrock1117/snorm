@@ -80,3 +80,15 @@
 - Fog/Night 仅进入未修改的 VOC evaluation，节点为 500/1000/1500/1650/2000。
 
 验证状态：CPU 数学 smoke 通过；真实数据可视化、checkpoint forward、单卡/三卡 GPU audit 与正式训练未执行。
+
+
+## A5-0 / Source-only Final-Representation Detector Refinement
+
+- 独立实验名为 `SNORM_EXPERIMENT=ASAN_A5_DET_REFINE`，训练数据严格限定为 `bdd_daytime_clear_train`；训练期间不构造 target/Fog/Night loader，也不执行 target evaluation 或 best selection。
+- 每个 source batch 使用同一 GT 计算两条已有 detector loss：clean source 直接进入冻结 backbone，transformed source 先在 `torch.no_grad()` 中执行固定 ASAN checkpoint 与 formal AHDR Step6，再进入冻结 backbone。
+- 两条 branch 均复用 `teacher.rpn_norm` 和 `teacher.box_head_norm` 的原生 RPN/ROI losses，总损失固定为 `L_clean + L_transformed`。
+- ASAN、AHDR/SNorm、backbone_0..3 全部冻结；optimizer 仅包含 `rpn_norm` 与 `box_head_norm`，固定 LR `5e-6`。
+- 首批 backward 后检查 ASAN/AHDR/backbone grad 为 0、RPN/ROI grad 大于 0；训练参数白名单在 DDP 包装前和 optimizer 构造时各检查一次。
+- A5-0 固定训练 1 epoch，输出 `ASAN_A5_DetRefine_sourceonly/a5_epoch_01.pth`。checkpoint 保存完整兼容模型状态但排除 `teacher.proj_norm.asan.*`；正式评估以该文件作为 `--resume`，ASAN 参数仍由 `SNORM_ASAN_CHECKPOINT` 独立严格加载。
+
+验证状态：仅完成代码静态审计；未运行 Python、训练、CUDA 或 evaluation。
