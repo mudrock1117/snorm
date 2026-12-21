@@ -602,6 +602,32 @@ def _parameter_grad_norm(parameters):
         squared = value if squared is None else squared + value
     return 0.0 if squared is None else float(squared.sqrt().item())
 
+def _capture_a5_rng_state():
+    state = {
+        'python': random.getstate(),
+        'numpy': np.random.get_state(),
+        'torch': torch.get_rng_state(),
+        'cuda': None,
+    }
+    if torch.cuda.is_available():
+        state['cuda'] = torch.cuda.get_rng_state()
+    return state
+
+
+def _restore_a5_rng_state(state):
+    if not isinstance(state, dict):
+        raise RuntimeError('[A5][resume] invalid RNG state')
+    random.setstate(state['python'])
+    np.random.set_state(state['numpy'])
+    torch.set_rng_state(state['torch'])
+    if state.get('cuda') is not None:
+        if not torch.cuda.is_available():
+            raise RuntimeError(
+                '[A5][resume] CUDA RNG state requires CUDA'
+            )
+        torch.cuda.set_rng_state(state['cuda'])
+
+
 def _cdfkd_named_adapters(teacher):
     result = []
     if getattr(teacher, 'cdfkd_adapter', None) is not None:
@@ -617,7 +643,8 @@ def term_sig_hanlder(signum, frame):
 
 def train_one_epoch(model_det, model_tran, optimizers, lr_schedulers, train_loader, target_loader, device, epoch, print_freq=10, writer=None, test_func=None, save_func=None, \
 det_cfg=None, args=None, i2i_cfg=None, save_cfg=None, eval_model=None, saver=None,\
-a3_controller=None):
+a3_controller=None, resume_skip_iterations=0,
+resume_rng_state=None):
     global global_step
     global global_start
     global global_index
@@ -631,6 +658,9 @@ a3_controller=None):
     asan_a3_gradient_checked = False
     asan_a4_gradient_checked = False
     a5_gradient_checked = False
+    _a5_rng_restored = resume_rng_state is None
+    if resume_skip_iterations < 0:
+        raise RuntimeError('[A5][resume] negative iteration skip')
     
     model_det.train()
     set_d1_frozen_detector_bn_eval(model_det)
@@ -658,6 +688,20 @@ a3_controller=None):
             tr_images, tr_trans, g_masks
     ) in enumerate(metric_logger.log_every(
             train_loader, print_freq, header)):
+        if _train_iteration_index < resume_skip_iterations:
+            continue
+        if not _a5_rng_restored:
+            _restore_a5_rng_state(resume_rng_state)
+            _a5_rng_restored = True
+            if dist_utils.is_main_process():
+                print(
+                    '[A5][resume] skipped_consumed_iterations={} '
+                    'next_iteration={}'.format(
+                        resume_skip_iterations,
+                        _train_iteration_index,
+                    ),
+                    flush=True,
+                )
         if (os.environ.get('SNORM_EXPERIMENT', 'E0') == 'ASAN_A0'
                 and _train_iteration_index == 1):
             print('[ASAN DEBUG] 23 second iteration entered', flush=True)
@@ -2533,6 +2577,26 @@ a3_controller=None):
                 print('[ASAN DEBUG] 20 scheduler step begin', flush=True)
             for lr_scheduler in lr_schedulers:
                 lr_scheduler.step()
+            if (os.environ.get('SNORM_EXPERIMENT', 'E0')
+                    == 'ASAN_A5_DET_REFINE'):
+                _a5_interval = int(os.environ.get(
+                    'SNORM_A5_CHECKPOINT_INTERVAL', '1500'
+                ))
+                if global_step % _a5_interval == 0:
+                    _a5_rng_states = dist_utils.all_gather(
+                        _capture_a5_rng_state()
+                    )
+                    save_func(
+                        'a5_latest.pth',
+                        a5_rolling=True,
+                        a5_consumed_iterations=(
+                            _train_iteration_index + 1
+                        ),
+                        a5_rng_states=_a5_rng_states,
+                    )
+                    del _a5_rng_states
+                    if dist_utils.get_world_size() > 1:
+                        torch.distributed.barrier()
             if _asan_debug_first_iteration:
                 print('[ASAN DEBUG] 21 scheduler step complete', flush=True)
         
@@ -2945,6 +3009,7 @@ def main(det_cfg, args):
     global best_mAP, best_sum_mAP, best_step
     global current_foggy_mAP, current_night_mAP
     global best_foggy_mAP, best_night_mAP
+    global global_step
     try:
         _inference_ablation_steps = int(os.environ.get(
             'SNORM_INFERENCE_STEP_ABLATION', '0'
@@ -4053,6 +4118,13 @@ def main(det_cfg, args):
     _a5 = _experiment_name == 'ASAN_A5_DET_REFINE'
     _asan_a0_training = _asan_a0 and not args.test_only
     _a5_training = _a5 and not args.test_only
+    _a5_resume_path = os.environ.get(
+        'SNORM_A5_RESUME_CHECKPOINT', ''
+    ).strip()
+    if _a5_resume_path and not _a5:
+        raise RuntimeError(
+            'SNORM_A5_RESUME_CHECKPOINT is only valid for A5'
+        )
     _asan_degradation_mode = os.environ.get(
         'SNORM_ASAN_DEGRADATION', 'mixed'
     ).strip().lower()
@@ -4464,6 +4536,13 @@ def main(det_cfg, args):
                 'A5 incompatible mechanisms enabled: %s'
                 % _a5_conflicts
             )
+        _a5_checkpoint_interval = int(os.environ.get(
+            'SNORM_A5_CHECKPOINT_INTERVAL', '1500'
+        ))
+        if _a5_checkpoint_interval <= 0:
+            raise RuntimeError(
+                'SNORM_A5_CHECKPOINT_INTERVAL must be positive'
+            )
         if int(det_cfg.SOLVER.EPOCHS) != 1:
             raise RuntimeError('A5-0 requires SOLVER.EPOCHS=1')
         _a5_lr = float(os.environ.get('SNORM_A5_LR', '5e-6'))
@@ -4477,6 +4556,9 @@ def main(det_cfg, args):
             print('Night used in training = False')
             print('[A5] fixed ASAN + formal AHDR Step6')
             print('[A5] loss = L_clean + L_transformed (1:1)')
+            print('[A5] rolling checkpoint interval = {}'.format(
+                _a5_checkpoint_interval
+            ))
 
     if _asan_a0 or _a5 or _input_normalizer == 'asan':
         _asan_debug_sync = os.environ.get(
@@ -6484,6 +6566,105 @@ def main(det_cfg, args):
           ]
           optimizers = [optimizer_model]
 
+    _a5_resume_epoch = None
+    _a5_resume_consumed = 0
+    _a5_resume_rng_state = None
+    if _a5_resume_path:
+        _a5_checkpoint = torch.load(
+            _a5_resume_path, map_location='cpu'
+        )
+        _a5_required_keys = {
+            'model', 'optimizer', 'scheduler', 'epoch',
+            'global_step', 'consumed_iterations', 'world_size',
+            'rng_states', 'a5_checkpoint_version',
+        }
+        _a5_missing_keys = sorted(
+            _a5_required_keys - set(_a5_checkpoint.keys())
+        )
+        if _a5_missing_keys:
+            raise RuntimeError(
+                '[A5][resume] missing checkpoint keys: %s'
+                % _a5_missing_keys
+            )
+        if (_a5_checkpoint['a5_checkpoint_version'] != 1
+                or not _a5_checkpoint.get(
+                    'a5_detector_refinement', False)
+                or not _a5_checkpoint.get(
+                    'asan_checkpoint_external', False)):
+            raise RuntimeError(
+                '[A5][resume] incompatible checkpoint identifier'
+            )
+        _a5_saved_world_size = int(_a5_checkpoint['world_size'])
+        if _a5_saved_world_size != dist_utils.get_world_size():
+            raise RuntimeError(
+                '[A5][resume] world size mismatch: saved={} current={}'
+                .format(
+                    _a5_saved_world_size,
+                    dist_utils.get_world_size(),
+                )
+            )
+        _a5_incompatible = model_without_ddp.load_state_dict(
+            _a5_checkpoint['model'], strict=False
+        )
+        _a5_expected_missing = set(
+            'teacher.proj_norm.asan.' + name
+            for name in model_without_ddp.teacher.proj_norm.asan.state_dict().keys()
+        )
+        if (set(_a5_incompatible.missing_keys)
+                != _a5_expected_missing
+                or _a5_incompatible.unexpected_keys):
+            raise RuntimeError(
+                '[A5][resume] model state mismatch: missing=%s '
+                'unexpected=%s'
+                % (
+                    sorted(_a5_incompatible.missing_keys),
+                    sorted(_a5_incompatible.unexpected_keys),
+                )
+            )
+        optimizers[0].load_state_dict(_a5_checkpoint['optimizer'])
+        schedulers[0].load_state_dict(_a5_checkpoint['scheduler'])
+        global_step = int(_a5_checkpoint['global_step'])
+        _a5_resume_epoch = int(_a5_checkpoint['epoch'])
+        _a5_resume_consumed = int(
+            _a5_checkpoint['consumed_iterations']
+        )
+        if (_a5_resume_epoch < 0
+                or _a5_resume_epoch >= int(det_cfg.SOLVER.EPOCHS)
+                or _a5_resume_consumed < 0
+                or _a5_resume_consumed > len(train_loader)):
+            raise RuntimeError(
+                '[A5][resume] invalid epoch/iteration progress'
+            )
+        _a5_rng_states = _a5_checkpoint['rng_states']
+        if len(_a5_rng_states) != dist_utils.get_world_size():
+            raise RuntimeError(
+                '[A5][resume] RNG world-size mismatch'
+            )
+        _a5_resume_rng_state = _a5_rng_states[
+            dist_utils.get_rank()
+        ]
+        if dist_utils.get_world_size() > 1:
+            torch.distributed.barrier()
+        if dist_utils.is_main_process():
+            print(
+                '[A5][resume] checkpoint={} epoch={} global_step={}'
+                .format(
+                    _a5_resume_path, _a5_resume_epoch, global_step
+                ),
+                flush=True,
+            )
+            print(
+                '[A5][resume] optimizer LR={} consumed_iterations={} '
+                'next_iteration={}'.format(
+                    [group['lr']
+                     for group in optimizers[0].param_groups],
+                    _a5_resume_consumed,
+                    _a5_resume_consumed,
+                ),
+                flush=True,
+            )
+        del _a5_checkpoint, _a5_rng_states
+
     losses_writer = None
     if dist_utils.is_main_process():
         losses_writer = SummaryWriter(os.path.join(work_dir, 'losses'))
@@ -6502,7 +6683,11 @@ def main(det_cfg, args):
     epochs = det_cfg.SOLVER.EPOCHS
     global total_steps
     global global_end
-    start_epoch = current_epoch + 1
+    start_epoch = (
+        _a5_resume_epoch
+        if _a5_resume_epoch is not None
+        else current_epoch + 1
+    )
     total_steps = (epochs - start_epoch) * len(train_loader)
     print("Start training, total epochs: {} ({} - {}), total steps: {}".format(epochs - start_epoch, start_epoch, epochs - 1, total_steps))
 
@@ -6574,7 +6759,11 @@ def main(det_cfg, args):
             set_d1_frozen_detector_bn_eval(model_det)
             return updated
 
-        def save_func(filename=None, save_str=None):
+        def save_func(
+                filename=None, save_str=None, a5_rolling=False,
+                a5_consumed_iterations=None, a5_rng_states=None):
+            if a5_rolling and not dist_utils.is_main_process():
+                return
             _save_model_state = model_without_ddp.state_dict()
             if os.environ.get(
                     'SNORM_EXPERIMENT', 'E0') == 'ASAN_A5_DET_REFINE':
@@ -6591,19 +6780,69 @@ def main(det_cfg, args):
                     'SNORM_EXPERIMENT', 'E0') == 'ASAN_A5_DET_REFINE':
                 state_dict['a5_detector_refinement'] = True
                 state_dict['asan_checkpoint_external'] = True
-            filename = filename if filename else 'model_epoch_{:02d}.pth'.format(epoch)
+            filename = (
+                filename if filename
+                else 'model_epoch_{:02d}.pth'.format(epoch)
+            )
             save_path = os.path.join(work_dir, filename)
-            dist_utils.save_on_master(state_dict, save_path)
+            if a5_rolling:
+                if filename != 'a5_latest.pth':
+                    raise RuntimeError(
+                        '[A5][checkpoint] rolling filename must be '
+                        'a5_latest.pth'
+                    )
+                if (a5_consumed_iterations is None
+                        or a5_rng_states is None):
+                    raise RuntimeError(
+                        '[A5][checkpoint] incomplete rolling state'
+                    )
+                state_dict.update({
+                    'optimizer': optimizers[0].state_dict(),
+                    'scheduler': schedulers[0].state_dict(),
+                    'epoch': epoch,
+                    'global_step': global_step,
+                    'consumed_iterations': int(
+                        a5_consumed_iterations
+                    ),
+                    'world_size': dist_utils.get_world_size(),
+                    'rng_states': a5_rng_states,
+                    'a5_checkpoint_version': 1,
+                })
+                temporary_path = save_path + '.tmp'
+                torch.save(state_dict, temporary_path)
+                os.replace(temporary_path, save_path)
+                print(
+                    '[A5][checkpoint] saved rolling checkpoint: '
+                    'step={} path={}'.format(global_step, save_path),
+                    flush=True,
+                )
+            else:
+                dist_utils.save_on_master(state_dict, save_path)
+                if dist_utils.is_main_process():
+                    print('Saved to {}'.format(save_path))
             if dist_utils.is_main_process() and save_str is not None:
                 with open(os.path.join(work_dir, 'best.txt'), 'w') as f:
                     f.write(save_str)
-
-            print('Saved to {}'.format(save_path))
+            del state_dict, _save_model_state
 
         epoch_start = time.time()
+        _resume_skip = (
+            _a5_resume_consumed
+            if _a5_resume_epoch is not None
+            and epoch == _a5_resume_epoch else 0
+        )
+        _resume_rng = (
+            _a5_resume_rng_state
+            if _a5_resume_epoch is not None else None
+        )
         train_one_epoch(model_det, None, optimizers, schedulers, train_loader, target_loader, device, epoch,
                 writer=losses_writer, test_func=test_func, save_func=save_func, det_cfg=det_cfg, args=args,
-                a3_controller=a3_controller)
+                a3_controller=a3_controller,
+                resume_skip_iterations=_resume_skip,
+                resume_rng_state=_resume_rng)
+        _a5_resume_epoch = None
+        _a5_resume_consumed = 0
+        _a5_resume_rng_state = None
         if os.environ.get('SNORM_EXPERIMENT', 'E0') == 'ASAN_A0':
             print(
                 '[ASAN DEBUG] main received train_one_epoch return',

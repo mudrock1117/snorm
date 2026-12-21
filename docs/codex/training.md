@@ -92,3 +92,11 @@
 - A5-0 固定训练 1 epoch，输出 `ASAN_A5_DetRefine_sourceonly/a5_epoch_01.pth`。checkpoint 保存完整兼容模型状态但排除 `teacher.proj_norm.asan.*`；正式评估以该文件作为 `--resume`，ASAN 参数仍由 `SNORM_ASAN_CHECKPOINT` 独立严格加载。
 
 验证状态：仅完成代码静态审计；未运行 Python、训练、CUDA 或 evaluation。
+
+
+### A5-0 滚动断点恢复
+
+- `SNORM_A5_CHECKPOINT_INTERVAL` 仅在 A5 生效，默认每 1500 个已完成 optimizer step 原子覆盖 `a5_latest.pth`；epoch 结束仍单独保存 `a5_epoch_01.pth`。
+- rolling checkpoint 保存不含 ASAN 参数的 A5 model state、optimizer、scheduler、epoch、global step、epoch 内已消费 iteration、world size 及每个 rank 的 Python/NumPy/Torch/CUDA RNG 状态。
+- `SNORM_A5_RESUME_CHECKPOINT` 与 `--resume` 语义独立：后者始终初始化 R1 base，前者随后恢复 A5 training state；ASAN 仍由 `SNORM_ASAN_CHECKPOINT` 独立加载。
+- epoch 中间恢复时三个 rank 使用同一 epoch 的 DistributedSampler，先一致跳过已消费 batch，不执行 forward/backward/optimizer/scheduler；在第一个剩余 batch 前恢复各自 RNG，下一次 optimizer step 使用连续的 `global_step`。
