@@ -498,11 +498,13 @@ class ModuleSet(nn.Module):
     def forward_a5_detector_refinement(
             self, images, img_metas, targets,
             results_parameters=None, test_exm=0):
-        if (os.environ.get('SNORM_EXPERIMENT', 'E0')
-                != 'ASAN_A5_DET_REFINE' or not self.training):
+        a5_experiment = os.environ.get('SNORM_EXPERIMENT', 'E0')
+        if (a5_experiment not in (
+                'ASAN_A5_DET_REFINE',
+                'ASAN_A5_SMALL_OBJECT_REFINE') or not self.training):
             raise RuntimeError(
                 'A5 detector refinement is training-only and requires '
-                'SNORM_EXPERIMENT=ASAN_A5_DET_REFINE'
+                'an A5 experiment'
             )
         if self.proj_norm._input_normalizer != 'asan':
             raise RuntimeError('A5 requires the ASAN input normalizer')
@@ -526,12 +528,27 @@ class ModuleSet(nn.Module):
         clean_proposals, clean_rpn_losses, _, _ = self.rpn_norm(
             images, clean_features, img_metas, targets
         )
+        clean_rpn_audit = (
+            dict(self.rpn_norm._a5_small_audit)
+            if a5_experiment == 'ASAN_A5_SMALL_OBJECT_REFINE'
+            and hasattr(self.rpn_norm, '_a5_small_audit') else None
+        )
         _, clean_box_losses, _, _, _, _, _, _, _ = self.box_head_norm(
             clean_features, clean_proposals, img_metas, targets,
             results_parameters=results_parameters, test_exm=test_exm,
         )
+        clean_roi_audit = (
+            dict(self.box_head_norm._a5_small_audit)
+            if a5_experiment == 'ASAN_A5_SMALL_OBJECT_REFINE'
+            and hasattr(self.box_head_norm, '_a5_small_audit') else None
+        )
         transformed_proposals, transformed_rpn_losses, _, _ = self.rpn_norm(
             images, transformed_features, img_metas, targets
+        )
+        transformed_rpn_audit = (
+            dict(self.rpn_norm._a5_small_audit)
+            if a5_experiment == 'ASAN_A5_SMALL_OBJECT_REFINE'
+            and hasattr(self.rpn_norm, '_a5_small_audit') else None
         )
         _, transformed_box_losses, _, _, _, _, _, _, _ = (
             self.box_head_norm(
@@ -540,6 +557,22 @@ class ModuleSet(nn.Module):
                 results_parameters=results_parameters, test_exm=test_exm,
             )
         )
+        transformed_roi_audit = (
+            dict(self.box_head_norm._a5_small_audit)
+            if a5_experiment == 'ASAN_A5_SMALL_OBJECT_REFINE'
+            and hasattr(self.box_head_norm, '_a5_small_audit') else None
+        )
+        if a5_experiment == 'ASAN_A5_SMALL_OBJECT_REFINE':
+            audits = (
+                clean_rpn_audit, clean_roi_audit,
+                transformed_rpn_audit, transformed_roi_audit,
+            )
+            if any(audit is None for audit in audits):
+                raise RuntimeError(
+                    'A5-1 required matched-GT audit is unavailable'
+                )
+        else:
+            audits = None
         return {
             'clean_rpn_losses': clean_rpn_losses,
             'clean_box_losses': clean_box_losses,
@@ -549,6 +582,14 @@ class ModuleSet(nn.Module):
             'clean_features_requires_grad': clean_features.requires_grad,
             'transformed_features_requires_grad': (
                 transformed_features.requires_grad
+            ),
+            'small_object_audit': (
+                {
+                    'clean_rpn': clean_rpn_audit,
+                    'clean_roi': clean_roi_audit,
+                    'transformed_rpn': transformed_rpn_audit,
+                    'transformed_roi': transformed_roi_audit,
+                } if audits is not None else None
             ),
         }
 

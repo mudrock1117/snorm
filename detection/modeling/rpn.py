@@ -1,3 +1,4 @@
+import os
 import torch
 
 import torch.nn as nn
@@ -141,6 +142,21 @@ class RPN(nn.Module):
         labels = []
         regression_targets = []
         real_boxes = []
+        a5_small_enabled = (
+            os.environ.get('SNORM_EXPERIMENT', 'E0')
+            == 'ASAN_A5_SMALL_OBJECT_REFINE'
+        )
+        small_matched_flags = []
+        gt_count = 0
+        small_gt_count = 0
+        small_weight = 1.0
+        if a5_small_enabled:
+            small_threshold = float(os.environ.get(
+                'SNORM_A5_SMALL_AREA_THRESHOLD', '0.01'
+            ))
+            small_weight = float(os.environ.get(
+                'SNORM_A5_SMALL_POS_WEIGHT', '1.25'
+            ))
         for batch_id in range(len(targets)):
             target = targets[batch_id]
             anchors_per_image = anchors[batch_id]
@@ -154,6 +170,25 @@ class RPN(nn.Module):
             #print('--00:', target['boxes'].size(), matched_idxs_for_target.size())
             target_boxes = target['boxes'][matched_idxs_for_target]
             real_boxes.append(target_boxes)
+            if a5_small_enabled:
+                image_area = float(img_width) * float(img_height)
+                if image_area <= 0.0:
+                    raise RuntimeError(
+                        'A5-1 RPN received invalid image area'
+                    )
+                gt_areas = (
+                    (target['boxes'][:, 2] - target['boxes'][:, 0])
+                    * (target['boxes'][:, 3] - target['boxes'][:, 1])
+                )
+                small_gt = (
+                    gt_areas / image_area <= small_threshold
+                )
+                matched_small = small_gt[
+                    matched_idxs_for_target
+                ] & (matched_idxs >= 0)
+                small_matched_flags.append(matched_small)
+                gt_count += int(target['boxes'].size(0))
+                small_gt_count += int(small_gt.long().sum().item())
             #print('--01:', target_boxes.size())
             labels_per_image = (matched_idxs >= 0).to(dtype=torch.float32)
 
@@ -200,6 +235,12 @@ class RPN(nn.Module):
         labels = cat(labels)
         regression_targets = cat(regression_targets)
         real_boxes = cat(real_boxes)
+        if a5_small_enabled:
+            if len(small_matched_flags) != len(targets):
+                raise RuntimeError(
+                    'A5-1 RPN matched-GT information is unavailable'
+                )
+            small_matched_flags = cat(small_matched_flags)
         
         '''
         concat_anchors = cat(anchors, dim=0)
@@ -217,16 +258,84 @@ class RPN(nn.Module):
         sampled_inds = torch.cat([sampled_pos_inds, sampled_neg_inds], dim=0)
         '''
 
-        box_loss = smooth_l1_loss(
-            box_regression[sampled_pos_inds],
-            regression_targets[sampled_pos_inds],
-            beta=1.0 / 9,
-            size_average=False,
-        ) / (sampled_inds.numel())
+        if a5_small_enabled:
+            positive_small = small_matched_flags[sampled_pos_inds]
+            positive_weights = objectness.new_ones(
+                sampled_pos_inds.numel()
+            )
+            positive_weights[positive_small] = small_weight
+            positive_count = sampled_pos_inds.numel()
+            sampled_count = sampled_inds.numel()
+            weight_sum = positive_weights.sum().clamp(min=1.0)
 
-        objectness_loss = F.binary_cross_entropy_with_logits(
-            objectness[sampled_inds], labels[sampled_inds]
-        )
+            positive_objectness = F.binary_cross_entropy_with_logits(
+                objectness[sampled_pos_inds],
+                labels[sampled_pos_inds],
+                reduction='none',
+            )
+            negative_objectness = F.binary_cross_entropy_with_logits(
+                objectness[sampled_neg_inds],
+                labels[sampled_neg_inds],
+                reduction='sum',
+            )
+            weighted_positive_objectness = (
+                (positive_weights * positive_objectness).sum()
+                * float(positive_count) / weight_sum
+            )
+            objectness_loss = (
+                weighted_positive_objectness + negative_objectness
+            ) / float(max(1, sampled_count))
+
+            difference = torch.abs(
+                box_regression[sampled_pos_inds]
+                - regression_targets[sampled_pos_inds]
+            )
+            regression_terms = torch.where(
+                difference < (1.0 / 9),
+                0.5 * difference ** 2 / (1.0 / 9),
+                difference - 0.5 * (1.0 / 9),
+            ).sum(dim=1)
+            weighted_regression_sum = (
+                (positive_weights * regression_terms).sum()
+                * float(positive_count) / weight_sum
+            )
+            box_loss = (
+                weighted_regression_sum
+                / float(max(1, sampled_count))
+            )
+
+            unweighted_objectness = F.binary_cross_entropy_with_logits(
+                objectness[sampled_inds], labels[sampled_inds]
+            )
+            unweighted_box = regression_terms.sum() / float(
+                max(1, sampled_count)
+            )
+            self._a5_small_audit = {
+                'gt_count': gt_count,
+                'small_gt_count': small_gt_count,
+                'positive_count': int(positive_count),
+                'small_positive_count': int(
+                    positive_small.long().sum().item()
+                ),
+                'mean_positive_weight': float(
+                    positive_weights.mean().item()
+                ) if positive_count > 0 else 0.0,
+                'unweighted_cls_loss': unweighted_objectness.detach(),
+                'weighted_cls_loss': objectness_loss.detach(),
+                'unweighted_reg_loss': unweighted_box.detach(),
+                'weighted_reg_loss': box_loss.detach(),
+            }
+        else:
+            box_loss = smooth_l1_loss(
+                box_regression[sampled_pos_inds],
+                regression_targets[sampled_pos_inds],
+                beta=1.0 / 9,
+                size_average=False,
+            ) / (sampled_inds.numel())
+
+            objectness_loss = F.binary_cross_entropy_with_logits(
+                objectness[sampled_inds], labels[sampled_inds]
+            )
         return objectness_loss, box_loss
     
     def IoU(self, pred, target, weight=None):

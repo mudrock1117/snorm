@@ -514,7 +514,9 @@ def convert_sync_batchnorm(model):
 
 def set_d1_frozen_detector_bn_eval(model):
     _experiment = os.environ.get('SNORM_EXPERIMENT', 'E0')
-    _a5 = _experiment == 'ASAN_A5_DET_REFINE'
+    _a5 = _experiment in (
+        'ASAN_A5_DET_REFINE', 'ASAN_A5_SMALL_OBJECT_REFINE'
+    )
     _asan_a1 = (
         _experiment == 'ASAN_A0'
         and os.environ.get(
@@ -758,7 +760,9 @@ resume_rng_state=None):
                 torch.cuda.empty_cache()
             else:
                 _exp_loop = os.environ.get('SNORM_EXPERIMENT', 'E0')
-                if _exp_loop == 'ASAN_A5_DET_REFINE':
+                if _exp_loop in (
+                        'ASAN_A5_DET_REFINE',
+                        'ASAN_A5_SMALL_OBJECT_REFINE'):
                     loss_dict_a5, outputs_a5 = model_det(
                         images, img_metas, s_targets,
                         mode_training=19, step_iter=global_step,
@@ -772,6 +776,50 @@ resume_rng_state=None):
                         )
                     _a5_stats = outputs_a5['a5']
                     _a5_total = loss_dict_a5['a5_total']
+                    if (_exp_loop == 'ASAN_A5_SMALL_OBJECT_REFINE'
+                            and not a5_gradient_checked):
+                        _small_audit = _a5_stats.get(
+                            'small_object_audit'
+                        )
+                        if not isinstance(_small_audit, dict):
+                            raise RuntimeError(
+                                '[A5-1] small-object audit is unavailable'
+                            )
+                        if dist_utils.is_main_process():
+                            print('[A5-1 FIRST-STEP RUNTIME AUDIT]')
+                            for _branch in (
+                                    'clean_rpn', 'clean_roi',
+                                    'transformed_rpn',
+                                    'transformed_roi'):
+                                _values = _small_audit[_branch]
+                                print(
+                                    '{} gt={} small_gt={} positives={} '
+                                    'small_positives={} mean_pos_weight='
+                                    '{:.6f} cls={:.6f}->{:.6f} '
+                                    'reg={:.6f}->{:.6f}'.format(
+                                        _branch,
+                                        _values['gt_count'],
+                                        _values['small_gt_count'],
+                                        _values['positive_count'],
+                                        _values[
+                                            'small_positive_count'],
+                                        _values[
+                                            'mean_positive_weight'],
+                                        float(_values[
+                                            'unweighted_cls_loss'
+                                        ].item()),
+                                        float(_values[
+                                            'weighted_cls_loss'
+                                        ].item()),
+                                        float(_values[
+                                            'unweighted_reg_loss'
+                                        ].item()),
+                                        float(_values[
+                                            'weighted_reg_loss'
+                                        ].item()),
+                                    ),
+                                    flush=True,
+                                )
                     if (not _a5_total.requires_grad
                             or not bool(torch.isfinite(_a5_total).item())):
                         raise RuntimeError('[A5] invalid total loss')
@@ -2577,8 +2625,9 @@ resume_rng_state=None):
                 print('[ASAN DEBUG] 20 scheduler step begin', flush=True)
             for lr_scheduler in lr_schedulers:
                 lr_scheduler.step()
-            if (os.environ.get('SNORM_EXPERIMENT', 'E0')
-                    == 'ASAN_A5_DET_REFINE'):
+            if os.environ.get('SNORM_EXPERIMENT', 'E0') in (
+                    'ASAN_A5_DET_REFINE',
+                    'ASAN_A5_SMALL_OBJECT_REFINE'):
                 _a5_interval = int(os.environ.get(
                     'SNORM_A5_CHECKPOINT_INTERVAL', '1500'
                 ))
@@ -2586,8 +2635,15 @@ resume_rng_state=None):
                     _a5_rng_states = dist_utils.all_gather(
                         _capture_a5_rng_state()
                     )
+                    _a5_rolling_name = (
+                        'a5_small_latest.pth'
+                        if os.environ.get(
+                            'SNORM_EXPERIMENT', 'E0'
+                        ) == 'ASAN_A5_SMALL_OBJECT_REFINE'
+                        else 'a5_latest.pth'
+                    )
                     save_func(
-                        'a5_latest.pth',
+                        _a5_rolling_name,
                         a5_rolling=True,
                         a5_consumed_iterations=(
                             _train_iteration_index + 1
@@ -2722,7 +2778,9 @@ resume_rng_state=None):
         )
         _is_d1 = _protected_ddp_exp in ('D1', 'D2', 'D3')
 
-        if _protected_ddp_exp in ('ASAN_A0', 'ASAN_A5_DET_REFINE'):
+        if _protected_ddp_exp in (
+                'ASAN_A0', 'ASAN_A5_DET_REFINE',
+                'ASAN_A5_SMALL_OBJECT_REFINE'):
             # Strict SDG: target-domain metrics cannot influence A0/A5 training.
             _should_evaluate = False
         elif _protected_ddp_exp == 'CDFKD':
@@ -2835,7 +2893,8 @@ resume_rng_state=None):
         if type(m).__name__ == 'SNorm':
             snorm_modules.append((name, m))
     _a3_active = os.environ.get('SNORM_EXPERIMENT', 'E0') in (
-        'A3', 'A4', 'B1', 'B2', 'ASAN_A5_DET_REFINE')
+        'A3', 'A4', 'B1', 'B2', 'ASAN_A5_DET_REFINE',
+        'ASAN_A5_SMALL_OBJECT_REFINE')
     for name, m in snorm_modules:
         if _a3_active:
             continue
@@ -4115,7 +4174,10 @@ def main(det_cfg, args):
         )
 
     _asan_a0 = _experiment_name == 'ASAN_A0'
-    _a5 = _experiment_name == 'ASAN_A5_DET_REFINE'
+    _a5 = _experiment_name in (
+        'ASAN_A5_DET_REFINE', 'ASAN_A5_SMALL_OBJECT_REFINE'
+    )
+    _a5_small = _experiment_name == 'ASAN_A5_SMALL_OBJECT_REFINE'
     _asan_a0_training = _asan_a0 and not args.test_only
     _a5_training = _a5 and not args.test_only
     _a5_resume_path = os.environ.get(
@@ -4165,7 +4227,7 @@ def main(det_cfg, args):
         if not (_asan_a0 or _a5):
             raise RuntimeError(
                 'no_adverse_prior is only valid with ASAN_A0 or '
-                'ASAN_A5_DET_REFINE'
+                'an A5 experiment'
             )
         if (_asan_a0_training
                 and os.environ.get('SNORM_ASAN_CHECKPOINT', '').strip()):
@@ -4463,7 +4525,7 @@ def main(det_cfg, args):
     if _a5:
         if args.test_only:
             raise RuntimeError(
-                'ASAN_A5_DET_REFINE is training-only; evaluate its '
+                'A5 detector refinement is training-only; evaluate its '
                 'checkpoint with SNORM_EXPERIMENT=ASAN_A0'
             )
         if _input_normalizer != 'asan':
@@ -4544,10 +4606,28 @@ def main(det_cfg, args):
                 'SNORM_A5_CHECKPOINT_INTERVAL must be positive'
             )
         if int(det_cfg.SOLVER.EPOCHS) != 1:
-            raise RuntimeError('A5-0 requires SOLVER.EPOCHS=1')
+            raise RuntimeError('A5 requires SOLVER.EPOCHS=1')
         _a5_lr = float(os.environ.get('SNORM_A5_LR', '5e-6'))
         if abs(_a5_lr - 5e-6) > 1e-12:
-            raise RuntimeError('A5-0 requires SNORM_A5_LR=5e-6')
+            raise RuntimeError('A5 requires SNORM_A5_LR=5e-6')
+        if _a5_small:
+            _a5_small_threshold = float(os.environ.get(
+                'SNORM_A5_SMALL_AREA_THRESHOLD', '0.01'
+            ))
+            _a5_small_weight = float(os.environ.get(
+                'SNORM_A5_SMALL_POS_WEIGHT', '1.25'
+            ))
+            if (not math.isfinite(_a5_small_threshold)
+                    or _a5_small_threshold <= 0.0
+                    or _a5_small_threshold > 1.0):
+                raise RuntimeError(
+                    'SNORM_A5_SMALL_AREA_THRESHOLD must be in (0, 1]'
+                )
+            if (not math.isfinite(_a5_small_weight)
+                    or _a5_small_weight < 1.0):
+                raise RuntimeError(
+                    'SNORM_A5_SMALL_POS_WEIGHT must be >= 1'
+                )
         if dist_utils.is_main_process():
             print('[A5 SOURCE-ONLY AUDIT]')
             print('source dataset = bdd_daytime_clear_train')
@@ -4559,6 +4639,24 @@ def main(det_cfg, args):
             print('[A5] rolling checkpoint interval = {}'.format(
                 _a5_checkpoint_interval
             ))
+            if _a5_small:
+                print('[A5-1 SMALL OBJECT AUDIT]')
+                print('experiment = ASAN_A5_SMALL_OBJECT_REFINE')
+                print('source dataset = bdd_daytime_clear_train')
+                print('target loader = None')
+                print('Fog used in training = False')
+                print('Night used in training = False')
+                print('small area threshold = {}'.format(
+                    _a5_small_threshold
+                ))
+                print('small positive weight = {}'.format(
+                    _a5_small_weight
+                ))
+                print('trainable modules = rpn_norm, box_head_norm')
+                print('frozen ASAN = True')
+                print('frozen AHDR = True')
+                print('frozen backbone = True')
+                print('clean/transformed balance = 1:1')
 
     if _asan_a0 or _a5 or _input_normalizer == 'asan':
         _asan_debug_sync = os.environ.get(
@@ -4570,7 +4668,7 @@ def main(det_cfg, args):
                 or _input_normalizer != 'asan'):
             raise RuntimeError(
                 'ASAN input normalization requires ASAN_A0 or '
-                'ASAN_A5_DET_REFINE'
+                'an A5 experiment'
             )
         _asan_conflicts = []
         if _adaptive_steps_v1:
@@ -4879,8 +4977,9 @@ def main(det_cfg, args):
             configure_b1_trainable_parameters(model_det)
     
     if (args.distributed
-            and os.environ.get('SNORM_EXPERIMENT', 'E0')
-            == 'ASAN_A5_DET_REFINE'):
+            and os.environ.get('SNORM_EXPERIMENT', 'E0') in (
+                'ASAN_A5_DET_REFINE',
+                'ASAN_A5_SMALL_OBJECT_REFINE')):
         for _parameter in model_det.parameters():
             _parameter.requires_grad_(False)
         for _parameter in model_det.teacher.rpn_norm.parameters():
@@ -5190,7 +5289,9 @@ def main(det_cfg, args):
                     'backbone_0..3 / rpn_norm / box_head_norm'
                 )
 
-            elif _experiment == 'ASAN_A5_DET_REFINE':
+            elif _experiment in (
+                    'ASAN_A5_DET_REFINE',
+                    'ASAN_A5_SMALL_OBJECT_REFINE'):
                 _asan_missing = set(
                     'teacher.proj_norm.asan.' + name
                     for name in
@@ -5525,12 +5626,23 @@ def main(det_cfg, args):
     
     work_dir = det_cfg.WORK_DIR
     _exp_wd = os.environ.get('SNORM_EXPERIMENT', 'E0')
-    if _exp_wd == 'ASAN_A5_DET_REFINE':
+    if _exp_wd in (
+            'ASAN_A5_DET_REFINE',
+            'ASAN_A5_SMALL_OBJECT_REFINE'):
         work_dir = os.path.abspath(
-            './debug/city_2_foggy/ASAN_A5_DetRefine_sourceonly'
+            './debug/city_2_foggy/'
+            + (
+                'ASAN_A5_SmallObjectRefine_sourceonly'
+                if _exp_wd == 'ASAN_A5_SMALL_OBJECT_REFINE'
+                else 'ASAN_A5_DetRefine_sourceonly'
+            )
         )
         print('[A5 WORK_DIR] {}'.format(work_dir))
-    if _exp_wd != 'E0' and _exp_wd != 'ASAN_A5_DET_REFINE':
+        if _exp_wd == 'ASAN_A5_SMALL_OBJECT_REFINE':
+            os.makedirs(work_dir, exist_ok=True)
+    if _exp_wd != 'E0' and _exp_wd not in (
+            'ASAN_A5_DET_REFINE',
+            'ASAN_A5_SMALL_OBJECT_REFINE'):
         _work_suffix = 'E2' if _exp_wd in ('A3', 'A4', 'B1', 'B2', 'C1', 'C2', 'C3', 'C3V2') else _exp_wd
         if not (
                 _exp_wd == 'ASAN_A0'
@@ -5979,7 +6091,9 @@ def main(det_cfg, args):
                   )
                   a3_controller = None
 
-              elif _exp == 'ASAN_A5_DET_REFINE':
+              elif _exp in (
+                      'ASAN_A5_DET_REFINE',
+                      'ASAN_A5_SMALL_OBJECT_REFINE'):
                   for _parameter in model_without_ddp.parameters():
                       _parameter.requires_grad_(False)
                   _a5_rpn_parameters = list(
@@ -6586,13 +6700,20 @@ def main(det_cfg, args):
                 '[A5][resume] missing checkpoint keys: %s'
                 % _a5_missing_keys
             )
+        _a5_saved_experiment = _a5_checkpoint.get(
+            'a5_experiment', 'ASAN_A5_DET_REFINE'
+        )
         if (_a5_checkpoint['a5_checkpoint_version'] != 1
                 or not _a5_checkpoint.get(
                     'a5_detector_refinement', False)
                 or not _a5_checkpoint.get(
-                    'asan_checkpoint_external', False)):
+                    'asan_checkpoint_external', False)
+                or _a5_saved_experiment != _experiment_name):
             raise RuntimeError(
-                '[A5][resume] incompatible checkpoint identifier'
+                '[A5][resume] incompatible checkpoint identifier: '
+                'saved={} current={}'.format(
+                    _a5_saved_experiment, _experiment_name
+                )
             )
         _a5_saved_world_size = int(_a5_checkpoint['world_size'])
         if _a5_saved_world_size != dist_utils.get_world_size():
@@ -6765,8 +6886,9 @@ def main(det_cfg, args):
             if a5_rolling and not dist_utils.is_main_process():
                 return
             _save_model_state = model_without_ddp.state_dict()
-            if os.environ.get(
-                    'SNORM_EXPERIMENT', 'E0') == 'ASAN_A5_DET_REFINE':
+            if os.environ.get('SNORM_EXPERIMENT', 'E0') in (
+                    'ASAN_A5_DET_REFINE',
+                    'ASAN_A5_SMALL_OBJECT_REFINE'):
                 _save_model_state = {
                     key: value
                     for key, value in _save_model_state.items()
@@ -6776,9 +6898,13 @@ def main(det_cfg, args):
                 'model': _save_model_state,
                 'current_epoch': epoch,
             }
-            if os.environ.get(
-                    'SNORM_EXPERIMENT', 'E0') == 'ASAN_A5_DET_REFINE':
+            if os.environ.get('SNORM_EXPERIMENT', 'E0') in (
+                    'ASAN_A5_DET_REFINE',
+                    'ASAN_A5_SMALL_OBJECT_REFINE'):
                 state_dict['a5_detector_refinement'] = True
+                state_dict['a5_experiment'] = os.environ.get(
+                    'SNORM_EXPERIMENT', 'E0'
+                )
                 state_dict['asan_checkpoint_external'] = True
             filename = (
                 filename if filename
@@ -6786,10 +6912,17 @@ def main(det_cfg, args):
             )
             save_path = os.path.join(work_dir, filename)
             if a5_rolling:
-                if filename != 'a5_latest.pth':
+                _expected_rolling_name = (
+                    'a5_small_latest.pth'
+                    if os.environ.get(
+                        'SNORM_EXPERIMENT', 'E0'
+                    ) == 'ASAN_A5_SMALL_OBJECT_REFINE'
+                    else 'a5_latest.pth'
+                )
+                if filename != _expected_rolling_name:
                     raise RuntimeError(
-                        '[A5][checkpoint] rolling filename must be '
-                        'a5_latest.pth'
+                        '[A5][checkpoint] rolling filename must be %s'
+                        % _expected_rolling_name
                     )
                 if (a5_consumed_iterations is None
                         or a5_rng_states is None):
@@ -6854,15 +6987,24 @@ def main(det_cfg, args):
         if (epoch > -1
                 and os.environ.get('SNORM_EXPERIMENT', 'E0')
                 not in ('D1', 'CDFKD', 'ASAN_A0',
-                        'ASAN_A5_DET_REFINE')):
+                        'ASAN_A5_DET_REFINE',
+                        'ASAN_A5_SMALL_OBJECT_REFINE')):
             updated = test_func()
             if updated:
                 save_func('best.pth', 'sum_mAP: {:.4f} (foggy: {:.4f}, night: {:.4f})'.format(best_mAP, current_foggy_mAP, current_night_mAP))
             print('Best sum mAP: {:.4f} (foggy: {:.4f}, night: {:.4f})'.format(best_mAP, current_foggy_mAP, current_night_mAP))
             
         # ASAN_A0 selection is source-only: fixed epoch, never target mAP.
-        if os.environ.get('SNORM_EXPERIMENT', 'E0') == 'ASAN_A5_DET_REFINE':
-            save_func('a5_epoch_01.pth')
+        if os.environ.get('SNORM_EXPERIMENT', 'E0') in (
+                'ASAN_A5_DET_REFINE',
+                'ASAN_A5_SMALL_OBJECT_REFINE'):
+            save_func(
+                'a5_small_epoch_01.pth'
+                if os.environ.get(
+                    'SNORM_EXPERIMENT', 'E0'
+                ) == 'ASAN_A5_SMALL_OBJECT_REFINE'
+                else 'a5_epoch_01.pth'
+            )
         elif os.environ.get('SNORM_EXPERIMENT', 'E0') == 'ASAN_A0':
             save_func('asan_epoch_{:02d}.pth'.format(epoch))
             _asan_fixed_steps = int(os.environ.get(

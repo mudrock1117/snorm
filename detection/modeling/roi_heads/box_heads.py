@@ -1,4 +1,5 @@
 from functools import partial
+import os
 import numpy as np
 
 import torch
@@ -173,10 +174,11 @@ BOX_PREDICTORS = {
     'resnet50_predictor': ResNetBoxPredictor,
 }
 
-def fastrcnn_loss(class_logits, box_regression, labels, regression_targets):
+def fastrcnn_loss(
+        class_logits, box_regression, labels, regression_targets,
+        small_positive_flags=None, small_positive_weight=1.0):
     labels = cat(labels, dim=0)
     regression_targets = cat(regression_targets, dim=0)
-    classification_loss = F.cross_entropy(class_logits, labels)
 
     # get indices that correspond to the regression targets for
     # the corresponding ground truth labels, to be used with
@@ -186,15 +188,74 @@ def fastrcnn_loss(class_logits, box_regression, labels, regression_targets):
     N, num_classes = class_logits.shape
     box_regression = box_regression.reshape(N, -1, 4)
 
-    box_loss = smooth_l1_loss(
-        box_regression[sampled_pos_inds_subset, labels_pos],
-        regression_targets[sampled_pos_inds_subset],
-        beta=1,
-        size_average=False,
-    )
-    box_loss = box_loss / labels.numel()
+    if small_positive_flags is None:
+        classification_loss = F.cross_entropy(class_logits, labels)
+        box_loss = smooth_l1_loss(
+            box_regression[sampled_pos_inds_subset, labels_pos],
+            regression_targets[sampled_pos_inds_subset],
+            beta=1,
+            size_average=False,
+        )
+        box_loss = box_loss / labels.numel()
+        return classification_loss, box_loss
 
-    return classification_loss, box_loss
+    small_positive_flags = cat(small_positive_flags, dim=0)
+    if small_positive_flags.numel() != labels.numel():
+        raise RuntimeError(
+            'A5-1 ROI matched-GT information is unavailable'
+        )
+    positive_small = small_positive_flags[sampled_pos_inds_subset]
+    positive_weights = class_logits.new_ones(
+        sampled_pos_inds_subset.numel()
+    )
+    positive_weights[positive_small] = small_positive_weight
+    positive_count = sampled_pos_inds_subset.numel()
+    total_count = labels.numel()
+    weight_sum = positive_weights.sum().clamp(min=1.0)
+
+    classification_terms = F.cross_entropy(
+        class_logits, labels, reduction='none'
+    )
+    negative_terms = classification_terms[labels == 0]
+    positive_terms = classification_terms[sampled_pos_inds_subset]
+    weighted_positive_classification = (
+        (positive_weights * positive_terms).sum()
+        * float(positive_count) / weight_sum
+    )
+    classification_loss = (
+        weighted_positive_classification + negative_terms.sum()
+    ) / float(max(1, total_count))
+
+    difference = torch.abs(
+        box_regression[sampled_pos_inds_subset, labels_pos]
+        - regression_targets[sampled_pos_inds_subset]
+    )
+    regression_terms = torch.where(
+        difference < 1.0,
+        0.5 * difference ** 2,
+        difference - 0.5,
+    ).sum(dim=1)
+    weighted_regression_sum = (
+        (positive_weights * regression_terms).sum()
+        * float(positive_count) / weight_sum
+    )
+    box_loss = weighted_regression_sum / float(max(1, total_count))
+    audit = {
+        'positive_count': int(positive_count),
+        'small_positive_count': int(
+            positive_small.long().sum().item()
+        ),
+        'mean_positive_weight': float(
+            positive_weights.mean().item()
+        ) if positive_count > 0 else 0.0,
+        'unweighted_cls_loss': classification_terms.mean().detach(),
+        'weighted_cls_loss': classification_loss.detach(),
+        'unweighted_reg_loss': (
+            regression_terms.sum() / float(max(1, total_count))
+        ).detach(),
+        'weighted_reg_loss': box_loss.detach(),
+    }
+    return classification_loss, box_loss, audit
 
 
 class BoxHead(nn.Module):
@@ -249,10 +310,23 @@ class BoxHead(nn.Module):
 
 
     def forward(self, features, proposals, img_metas, targets=None, results_parameters=None, eval_pms_mode=False, test_exm=0):
+        a5_small_enabled = (
+            os.environ.get('SNORM_EXPERIMENT', 'E0')
+            == 'ASAN_A5_SMALL_OBJECT_REFINE'
+        )
         if self.training and targets is not None and test_exm==0:
             #print('---3:', test_exm)
             with torch.no_grad():
-                proposals, labels, regression_targets, masks = self.select_training_samples(proposals, targets)
+                training_samples = self.select_training_samples(
+                    proposals, targets, img_metas
+                )
+                if a5_small_enabled:
+                    (proposals, labels, regression_targets, masks,
+                     small_positive_flags) = training_samples
+                else:
+                    proposals, labels, regression_targets, masks = (
+                        training_samples
+                    )
  
         is_target_domain = self.training and targets is None
         roi_features = self.pooler(features, proposals)
@@ -297,7 +371,22 @@ class BoxHead(nn.Module):
 
         if self.training and targets is not None:
             class_logits, box_regression, box_features = self.box_predictor(roi_features)
-            classification_loss, box_loss = fastrcnn_loss(class_logits, box_regression, labels, regression_targets)
+            if a5_small_enabled:
+                small_weight = float(os.environ.get(
+                    'SNORM_A5_SMALL_POS_WEIGHT', '1.25'
+                ))
+                classification_loss, box_loss, loss_audit = fastrcnn_loss(
+                    class_logits, box_regression, labels,
+                    regression_targets, small_positive_flags,
+                    small_positive_weight=small_weight,
+                )
+                loss_audit.update(self._a5_small_sampling_audit)
+                self._a5_small_audit = loss_audit
+            else:
+                classification_loss, box_loss = fastrcnn_loss(
+                    class_logits, box_regression, labels,
+                    regression_targets,
+                )
 
             loss = {
                 'rcnn_cls_loss': classification_loss,
@@ -710,10 +799,21 @@ class BoxHead(nn.Module):
         
         return img_metas
 
-    def select_training_samples(self, proposals, targets):
+    def select_training_samples(self, proposals, targets, img_metas=None):
         labels = []
         regression_targets = []
         masks = []
+        a5_small_enabled = (
+            os.environ.get('SNORM_EXPERIMENT', 'E0')
+            == 'ASAN_A5_SMALL_OBJECT_REFINE'
+        )
+        small_positive_flags = []
+        gt_count = 0
+        small_gt_count = 0
+        if a5_small_enabled:
+            small_threshold = float(os.environ.get(
+                'SNORM_A5_SMALL_AREA_THRESHOLD', '0.01'
+            ))
         for batch_id in range(len(targets)):
             target = targets[batch_id]
             proposals_per_image = proposals[batch_id]
@@ -725,6 +825,30 @@ class BoxHead(nn.Module):
 
             target_boxes = target['boxes'][matched_idxs_for_target]
             target_labels = target['labels'][matched_idxs_for_target]
+            if a5_small_enabled:
+                if img_metas is None:
+                    raise RuntimeError(
+                        'A5-1 ROI requires source image shape metadata'
+                    )
+                img_width, img_height = img_metas[
+                    batch_id
+                ]['img_shape']
+                image_area = float(img_width) * float(img_height)
+                if image_area <= 0.0:
+                    raise RuntimeError(
+                        'A5-1 ROI received invalid image area'
+                    )
+                gt_areas = (
+                    (target['boxes'][:, 2] - target['boxes'][:, 0])
+                    * (target['boxes'][:, 3] - target['boxes'][:, 1])
+                )
+                small_gt = gt_areas / image_area <= small_threshold
+                small_positive_flags.append(
+                    small_gt[matched_idxs_for_target]
+                    & (matched_idxs >= 0)
+                )
+                gt_count += int(target['boxes'].size(0))
+                small_gt_count += int(small_gt.long().sum().item())
 
             if 'masks' in target:
                 target_masks = target['masks'][matched_idxs_for_target]
@@ -757,9 +881,22 @@ class BoxHead(nn.Module):
             proposals[img_idx] = proposals[img_idx][img_sampled_inds]
             labels[img_idx] = labels[img_idx][img_sampled_inds]
             regression_targets[img_idx] = regression_targets[img_idx][img_sampled_inds]
+            if a5_small_enabled:
+                small_positive_flags[img_idx] = (
+                    small_positive_flags[img_idx][img_sampled_inds]
+                )
             if len(masks) > 0:
                 masks[img_idx] = masks[img_idx][img_sampled_inds]
 
+        if a5_small_enabled:
+            self._a5_small_sampling_audit = {
+                'gt_count': gt_count,
+                'small_gt_count': small_gt_count,
+            }
+            return (
+                proposals, labels, regression_targets, masks,
+                small_positive_flags,
+            )
         return proposals, labels, regression_targets, masks
     
     def deconde_boxes(self, box_regression, proposals):

@@ -281,10 +281,11 @@ class FasterRCNN(nn.Module):
 
             ########A5 source-only final-representation detector refinement########
             if mode_training == 19:
-                if (os.environ.get('SNORM_EXPERIMENT', 'E0')
-                        != 'ASAN_A5_DET_REFINE'):
+                if os.environ.get('SNORM_EXPERIMENT', 'E0') not in (
+                        'ASAN_A5_DET_REFINE',
+                        'ASAN_A5_SMALL_OBJECT_REFINE'):
                     raise RuntimeError(
-                        'mode_training=19 requires ASAN_A5_DET_REFINE'
+                        'mode_training=19 requires an A5 experiment'
                     )
                 a5 = self.teacher.forward_a5_detector_refinement(
                     tc_images, img_metas, targets_,
@@ -336,6 +337,8 @@ class FasterRCNN(nn.Module):
                         'clean_features_requires_grad'],
                     'transformed_features_requires_grad': a5[
                         'transformed_features_requires_grad'],
+                    'small_object_audit': a5[
+                        'small_object_audit'],
                 }
                 return loss_dict, outputs
 

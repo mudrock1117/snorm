@@ -100,3 +100,35 @@
 - rolling checkpoint 保存不含 ASAN 参数的 A5 model state、optimizer、scheduler、epoch、global step、epoch 内已消费 iteration、world size 及每个 rank 的 Python/NumPy/Torch/CUDA RNG 状态。
 - `SNORM_A5_RESUME_CHECKPOINT` 与 `--resume` 语义独立：后者始终初始化 R1 base，前者随后恢复 A5 training state；ASAN 仍由 `SNORM_ASAN_CHECKPOINT` 独立加载。
 - epoch 中间恢复时三个 rank 使用同一 epoch 的 DistributedSampler，先一致跳过已消费 batch，不执行 forward/backward/optimizer/scheduler；在第一个剩余 batch 前恢复各自 RNG，下一次 optimizer step 使用连续的 `global_step`。
+
+
+## A5-1 / Source-only Small-Object Detector Refinement
+
+- 独立实验名为 `SNORM_EXPERIMENT=ASAN_A5_SMALL_OBJECT_REFINE`；A5-0 的 `ASAN_A5_DET_REFINE` 路径、loss 和 checkpoint 名称保持不变。
+- 数据严格限定为 `bdd_daytime_clear_train`，训练期间 `target_loader=None`，不构造 Fog/Night loader，不执行 target metric checkpoint selection。
+- 架构保持 A5 双视图：clean source 与同一 source 经冻结 ASAN + formal AHDR Step1-6 的 transformed view，各执行一次冻结 backbone + 共享可训练 `rpn_norm/box_head_norm`；没有第三次 detector forward。
+- 小目标仅由 source GT 定义：`box_area / image_area <= SNORM_A5_SMALL_AREA_THRESHOLD`，默认阈值 `0.01`。正 anchor/proposal 匹配小 GT 时权重为 `SNORM_A5_SMALL_POS_WEIGHT`（默认 `1.25`），其他正例和全部负例权重为 1。
+- classification 保留负例原贡献，并把加权正例归一化为 `sum(w*l) * N_pos / sum(w)`；最后仍除以原 sampled count。regression 对正例逐样本 SmoothL1 求和后使用同一归一化，并继续除以原 sampled count。权重为 1 时严格退化为旧 reduction；clean/transformed 顶层仍为 1:1。
+- matched-GT 索引在 RPN matcher 与 ROI matcher 后、sampler 前生成小目标标记，并随相同 sampled indices 筛选。首步分别报告 clean/transformed 的 GT、小 GT、RPN/ROI 正例、小目标正例、平均正权重及加权前后 component loss。
+- trainable 仍只有 `teacher.rpn_norm` 与 `teacher.box_head_norm`；ASAN、AHDR/SNorm、backbone 冻结，并沿用 A5 gradient audit。
+- 独立目录：`./debug/city_2_foggy/ASAN_A5_SmallObjectRefine_sourceonly/`。rolling checkpoint 为原子覆盖的 `a5_small_latest.pth`，final 为 `a5_small_epoch_01.pth`；`SNORM_A5_RESUME_CHECKPOINT` 会校验 checkpoint experiment identifier，不能与 A5-0 rolling state 混用。
+
+工程静态验证（不加载数据/checkpoint）：
+
+```bash
+python -m py_compile detection/modeling/rpn.py detection/modeling/roi_heads/box_heads.py detection/modeling/ModuleSet.py detection/modeling/faster_rcnn.py train_single_c2f_bn_color_0112_render_ahdr.py
+```
+
+正式三卡 source-only 训练（不使用物理 GPU0）：
+
+```bash
+CUDA_VISIBLE_DEVICES=1,2,3 SNORM_EXPERIMENT=ASAN_A5_SMALL_OBJECT_REFINE SNORM_INPUT_NORMALIZER=asan SNORM_ASAN_DEGRADATION=no_adverse_prior SNORM_ASAN_CHECKPOINT=./debug/city_2_foggy/ASAN_A4_AHDRResidual_sourceonly_ddp3/asan_epoch_01.pth SNORM_A5_SMALL_AREA_THRESHOLD=0.01 SNORM_A5_SMALL_POS_WEIGHT=1.25 SNORM_A5_LR=5e-6 SNORM_A5_CHECKPOINT_INTERVAL=1500 SNORM_STEPS=6 SNORM_RES_W=0.6 SNORM_STEP6_SRC=5 SNORM_EMA=0.85 python -m torch.distributed.launch --nproc_per_node=3 train_single_c2f_bn_color_0112_render_ahdr.py --config-file configs/dbias/city_2_foggy/domain_det_s0_moe_bn_color_train800_test800.yaml --resume ./debug/city_2_foggy/E2_R1_head_refine_lr5e6/E1/best.pth
+```
+
+正式三卡 Fog/Night 最终评估（固定 A4 ASAN 与 A5-1 detector checkpoint，仅 test time 使用 target datasets）：
+
+```bash
+CUDA_VISIBLE_DEVICES=1,2,3 SNORM_EXPERIMENT=ASAN_A0 SNORM_INPUT_NORMALIZER=asan SNORM_ASAN_DEGRADATION=no_adverse_prior SNORM_ASAN_CHECKPOINT=./debug/city_2_foggy/ASAN_A4_AHDRResidual_sourceonly_ddp3/asan_epoch_01.pth SNORM_STEPS=6 SNORM_RES_W=0.6 SNORM_STEP6_SRC=5 SNORM_EMA=0.85 python -m torch.distributed.launch --nproc_per_node=3 train_single_c2f_bn_color_0112_render_ahdr.py --config-file configs/dbias/city_2_foggy/domain_det_s0_moe_bn_color_train800_test800.yaml --resume ./debug/city_2_foggy/ASAN_A5_SmallObjectRefine_sourceonly/a5_small_epoch_01.pth --test-only
+```
+
+验证状态：完成静态代码审计；未运行训练、CUDA、数据集 evaluation，未声明性能结果。
