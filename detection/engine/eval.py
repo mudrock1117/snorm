@@ -411,6 +411,8 @@ def run_asan_source_step_audit(model, data_loader, device, output_dir,
 
         img_meta = img_metas[0]
         image_id = img_meta['img_info']['id']
+    if hasattr(image_id, 'item'):
+        image_id = image_id.item()
         utilities = {}
         for step in range(1, 7):
             if step not in detections or len(detections[step]) != 1:
@@ -845,6 +847,338 @@ def run_asan_alpha_oracle_audit(model, data_loader, device, output_dir):
 
 
 
+
+def _a5_stage_recall_enabled():
+    raw = os.environ.get(
+        'SNORM_A5_STAGE_RECALL_DIAGNOSTIC', '0'
+    ).strip()
+    if raw not in ('0', '1'):
+        raise ValueError(
+            'SNORM_A5_STAGE_RECALL_DIAGNOSTIC must be 0 or 1'
+        )
+    return raw == '1'
+
+
+def _a5_stage_max_iou(gt_box, candidate_boxes):
+    if len(candidate_boxes) == 0:
+        return 0.0
+    return max(
+        _compute_iou(gt_box, candidate_box)
+        for candidate_box in candidate_boxes
+    )
+
+
+def _a5_stage_class_name(dataset, label):
+    category = int(label)
+    if hasattr(dataset, 'label2cat'):
+        category = int(dataset.label2cat.get(category, category))
+    if (hasattr(dataset, 'CLASSES')
+            and 0 <= category < len(dataset.CLASSES)):
+        return str(dataset.CLASSES[category])
+    return str(category)
+
+
+def _a5_stage_build_records(
+        dataset, img_meta, targets, detection, proposal_payload):
+    if not proposal_payload.get(
+            'roi_input_is_rpn_post_nms', False):
+        raise RuntimeError(
+            'A5-D1 requires ROI input to be the captured RPN proposals'
+        )
+    proposals = proposal_payload.get('rpn_post_nms_proposals')
+    if proposals is None or len(proposals) != 1:
+        raise RuntimeError(
+            'A5-D1 requires one captured proposal tensor per eval sample'
+        )
+    proposal_boxes = proposals[0].numpy().tolist()
+    final_boxes = detection['boxes'].detach().cpu().numpy().tolist()
+    final_labels = detection[
+        'labels'].detach().cpu().numpy().tolist()
+    gt_boxes = targets[0]['boxes']
+    gt_labels = targets[0]['labels']
+    if torch.is_tensor(gt_boxes):
+        gt_boxes = gt_boxes.detach().cpu().numpy().tolist()
+    else:
+        gt_boxes = np.asarray(gt_boxes).tolist()
+    if torch.is_tensor(gt_labels):
+        gt_labels = gt_labels.detach().cpu().numpy().tolist()
+    else:
+        gt_labels = np.asarray(gt_labels).tolist()
+
+    img_width, img_height = img_meta['img_shape']
+    image_area = float(img_width) * float(img_height)
+    if image_area <= 0.0:
+        raise RuntimeError('A5-D1 received invalid effective image size')
+    threshold = float(os.environ.get(
+        'SNORM_A5_SMALL_AREA_THRESHOLD', '0.01'
+    ))
+    image_id = img_meta['img_info']['id']
+    records = []
+    for gt_index, (gt_box, gt_label) in enumerate(
+            zip(gt_boxes, gt_labels)):
+        gt_area = max(
+            0.0, float(gt_box[2]) - float(gt_box[0])
+        ) * max(0.0, float(gt_box[3]) - float(gt_box[1]))
+        relative_area = gt_area / image_area
+        rpn_max = {}
+        for top_k in (100, 300, 1000):
+            effective_k = min(top_k, len(proposal_boxes))
+            rpn_max[str(top_k)] = _a5_stage_max_iou(
+                gt_box, proposal_boxes[:effective_k]
+            )
+        roi_max = _a5_stage_max_iou(gt_box, proposal_boxes)
+        rpn_full_max = roi_max
+        final_loc_max = _a5_stage_max_iou(gt_box, final_boxes)
+        class_boxes = [
+            box for box, label in zip(final_boxes, final_labels)
+            if int(label) == int(gt_label)
+        ]
+        final_class_max = _a5_stage_max_iou(gt_box, class_boxes)
+        rpn_recalled = rpn_full_max >= 0.5
+        roi_recalled = roi_max >= 0.5
+        final_loc_recalled = final_loc_max >= 0.5
+        final_class_recalled = final_class_max >= 0.5
+        if not rpn_recalled:
+            stage_status = 'rpn_miss'
+        elif not roi_recalled:
+            stage_status = 'rpn_to_roi_drop'
+        elif not final_loc_recalled:
+            stage_status = 'roi_to_final_localization_drop'
+        elif not final_class_recalled:
+            stage_status = 'localization_to_class_drop'
+        else:
+            stage_status = 'final_recalled'
+        records.append({
+            'record_key': '%s:%d' % (str(image_id), gt_index),
+            'image_id': image_id,
+            'gt_index': gt_index,
+            'class_id': int(gt_label),
+            'class': _a5_stage_class_name(dataset, gt_label),
+            'relative_area': relative_area,
+            'is_small': relative_area <= threshold,
+            'rpn_max_iou': rpn_max,
+            'rpn_full_max_iou': rpn_full_max,
+            'rpn_recalled': rpn_recalled,
+            'roi_max_iou': roi_max,
+            'roi_recalled': roi_recalled,
+            'final_loc_max_iou': final_loc_max,
+            'final_loc_recalled': final_loc_recalled,
+            'final_class_max_iou': final_class_max,
+            'final_class_recalled': final_class_recalled,
+            'stage_status': stage_status,
+        })
+    return records
+
+
+def _a5_stage_count_ratio(count, total):
+    return {
+        'count': int(count),
+        'total': int(total),
+        'ratio': (
+            float(count) / float(total) if total > 0 else 0.0
+        ),
+    }
+
+
+def _a5_stage_iou_summary(values):
+    return {
+        'mean_max_iou': (
+            float(np.mean(values)) if values else 0.0
+        ),
+        'median_max_iou': (
+            float(np.median(values)) if values else 0.0
+        ),
+    }
+
+
+def _a5_stage_subset_summary(records):
+    total = len(records)
+    summary = {'gt_count': total, 'rpn': {}}
+    for top_k in ('100', '300', '1000'):
+        values = [
+            float(record['rpn_max_iou'][top_k])
+            for record in records
+        ]
+        item = _a5_stage_iou_summary(values)
+        item['iou50'] = _a5_stage_count_ratio(
+            sum(value >= 0.5 for value in values), total
+        )
+        item['iou75'] = _a5_stage_count_ratio(
+            sum(value >= 0.75 for value in values), total
+        )
+        summary['rpn'][top_k] = item
+
+    for name, key in (
+            ('roi', 'roi_max_iou'),
+            ('final_localization', 'final_loc_max_iou'),
+            ('final_class_aware', 'final_class_max_iou')):
+        values = [float(record[key]) for record in records]
+        item = _a5_stage_iou_summary(values)
+        item['iou50'] = _a5_stage_count_ratio(
+            sum(value >= 0.5 for value in values), total
+        )
+        item['iou75'] = _a5_stage_count_ratio(
+            sum(value >= 0.75 for value in values), total
+        )
+        summary[name] = item
+
+    stage_names = (
+        'rpn_miss',
+        'rpn_to_roi_drop',
+        'roi_to_final_localization_drop',
+        'localization_to_class_drop',
+        'final_recalled',
+    )
+    summary['stage_drop'] = dict(
+        (name, _a5_stage_count_ratio(
+            sum(record['stage_status'] == name for record in records),
+            total,
+        ))
+        for name in stage_names
+    )
+    if sum(
+            summary['stage_drop'][name]['count']
+            for name in stage_names) != total:
+        raise RuntimeError(
+            'A5-D1 stage decomposition does not partition GT'
+        )
+    return summary
+
+
+def _write_a5_stage_recall_diagnostic(
+        dataset, local_records, output_dir):
+    gathered = all_gather(local_records)
+    if not is_main_process():
+        return
+    merged = {}
+    for rank_records in gathered:
+        for record in rank_records:
+            key = record['record_key']
+            if key in merged:
+                previous = merged[key]
+                identity_matches = (
+                    previous['class_id'] == record['class_id']
+                    and previous['is_small'] == record['is_small']
+                    and previous['stage_status'] == record['stage_status']
+                )
+                numeric_fields = (
+                    'relative_area', 'rpn_full_max_iou',
+                    'roi_max_iou', 'final_loc_max_iou',
+                    'final_class_max_iou',
+                )
+                numeric_matches = all(
+                    abs(float(previous[name])
+                        - float(record[name])) <= 1e-6
+                    for name in numeric_fields
+                )
+                topk_matches = all(
+                    abs(float(previous['rpn_max_iou'][top_k])
+                        - float(record['rpn_max_iou'][top_k]))
+                    <= 1e-6
+                    for top_k in ('100', '300', '1000')
+                )
+                if not (
+                        identity_matches
+                        and numeric_matches
+                        and topk_matches):
+                    raise RuntimeError(
+                        'A5-D1 duplicate GT record differs across ranks: %s'
+                        % key
+                    )
+                continue
+            merged[key] = record
+    records = [
+        merged[key] for key in sorted(merged.keys())
+    ]
+    all_records = records
+    small_records = [
+        record for record in records if record['is_small']
+    ]
+    non_small_records = [
+        record for record in records if not record['is_small']
+    ]
+    requested_classes = (
+        'bus', 'bike', 'car', 'motor', 'person', 'rider', 'truck'
+    )
+    per_class = {}
+    for class_name in requested_classes:
+        class_records = [
+            record for record in small_records
+            if record['class'].lower() == class_name
+        ]
+        class_summary = _a5_stage_subset_summary(class_records)
+        per_class[class_name] = {
+            'gt_count': class_summary['gt_count'],
+            'rpn_300_iou50': class_summary[
+                'rpn']['300']['iou50'],
+            'final_localization_iou50': class_summary[
+                'final_localization']['iou50'],
+            'final_class_aware_iou50': class_summary[
+                'final_class_aware']['iou50'],
+        }
+
+    summary = {
+        'checkpoint': os.environ.get(
+            '_SNORM_A5_STAGE_RECALL_CHECKPOINT', ''
+        ),
+        'dataset': str(dataset.dataset_name),
+        'small_area_threshold': float(os.environ.get(
+            'SNORM_A5_SMALL_AREA_THRESHOLD', '0.01'
+        )),
+        'roi_input_is_rpn_post_nms': True,
+        'stage_decomposition_reference': (
+            'full post-NMS RPN/ROI input IoU>=0.50'
+        ),
+        'all': _a5_stage_subset_summary(all_records),
+        'small': _a5_stage_subset_summary(small_records),
+        'non_small': _a5_stage_subset_summary(non_small_records),
+        'per_class': per_class,
+        'records': records,
+    }
+    diagnostic_dir = os.environ.get(
+        'SNORM_A5_STAGE_RECALL_DIAGNOSTIC_DIR', ''
+    ).strip() or output_dir
+    os.makedirs(diagnostic_dir, exist_ok=True)
+    path = os.path.join(
+        diagnostic_dir, 'a5_stage_recall_diagnostic.json'
+    )
+    with open(path, 'w') as stream:
+        json.dump(summary, stream, indent=2, sort_keys=True)
+
+    small = summary['small']
+    print('[A5-D1][small]')
+    print('GT                         = %d' % small['gt_count'])
+    for top_k in ('100', '300', '1000'):
+        item = small['rpn'][top_k]['iou50']
+        print(
+            'RPN@%s IoU50                 = %d / %d = %.2f%%'
+            % (top_k, item['count'], item['total'],
+               100.0 * item['ratio'])
+        )
+    for label, key in (
+            ('ROI candidate IoU50', 'roi'),
+            ('Final localization IoU50', 'final_localization'),
+            ('Final class-aware IoU50', 'final_class_aware')):
+        item = small[key]['iou50']
+        print(
+            '%-28s = %d / %d = %.2f%%'
+            % (label, item['count'], item['total'],
+               100.0 * item['ratio'])
+        )
+    for label, key in (
+            ('RPN miss count', 'rpn_miss'),
+            ('RPN -> ROI additional drop', 'rpn_to_roi_drop'),
+            ('ROI -> final localization drop',
+             'roi_to_final_localization_drop'),
+            ('localization -> class-aware drop',
+             'localization_to_class_drop'),
+            ('final recalled', 'final_recalled')):
+        print(
+            '%-36s = %d'
+            % (label, small['stage_drop'][key]['count'])
+        )
+    print('[A5-D1] JSON=%s' % path)
+
 def evaluation(model, data_loaders, device, types=('coco',), output_dir='./evaluations/', iteration=None, viz=False):
     if not isinstance(data_loaders, (list, tuple)):
         data_loaders = (data_loaders,)
@@ -949,6 +1283,21 @@ def do_evaluation(model, data_loader, device, types, output_dir, iteration=None,
     _debug_det_dir = os.environ.get('SNORM_DEBUG_DET_DIR', './debug_dets')
     _debug_dets = {}
     _debug_gts = {}
+    _a5_stage_recall = _a5_stage_recall_enabled()
+    _a5_stage_records = []
+    _a5_stage_image_count = 0
+    _a5_stage_max_images = int(os.environ.get(
+        'SNORM_A5_STAGE_RECALL_MAX_IMAGES', '0'
+    ))
+    if _a5_stage_max_images < 0:
+        raise ValueError(
+            'SNORM_A5_STAGE_RECALL_MAX_IMAGES must be >= 0'
+        )
+    if (_a5_stage_recall
+            and str(dataset.dataset_name) != 'bdd_daytime_fog_test'):
+        raise RuntimeError(
+            'A5-D1 is restricted to bdd_daytime_fog_test'
+        )
     
     for images, img_metas, targets, _, _, _, _, _ in metric_logger.log_every(data_loader, 10, header):
         assert len(targets) == 1
@@ -956,6 +1305,30 @@ def do_evaluation(model, data_loader, device, types, output_dir, iteration=None,
         model_time = time.time()
         
         det = model(images, img_metas, targets, moe_mode=7)[0]
+        if _a5_stage_recall:
+            _model_inner = (
+                model.module if hasattr(model, 'module') else model
+            )
+            _stage_payload = getattr(
+                _model_inner.teacher,
+                '_a5_stage_recall_batch',
+                None,
+            )
+            if _stage_payload is None:
+                raise RuntimeError(
+                    'A5-D1 proposal payload was not produced'
+                )
+            delattr(
+                _model_inner.teacher,
+                '_a5_stage_recall_batch',
+            )
+            _a5_stage_records.extend(
+                _a5_stage_build_records(
+                    dataset, img_metas[0], targets, det,
+                    _stage_payload,
+                )
+            )
+            _a5_stage_image_count += 1
             
         boxes, scores, labels = det['boxes'], det['scores'], det['labels']
 
@@ -1068,9 +1441,31 @@ def do_evaluation(model, data_loader, device, types, output_dir, iteration=None,
             img_info['id']: result
         })
         metric_logger.update(model_time=model_time)
+        if (_a5_stage_recall
+                and _a5_stage_max_images > 0
+                and _a5_stage_image_count >= _a5_stage_max_images):
+            break
 
     if get_world_size() > 1:
         dist.barrier()
+
+    if _a5_stage_recall:
+        _write_a5_stage_recall_diagnostic(
+            dataset, _a5_stage_records, output_dir
+        )
+        if _a5_stage_max_images > 0:
+            if is_main_process():
+                print(
+                    '[A5-D1] smoke mode stopped after %d images/rank; '
+                    'formal VOC evaluation skipped'
+                    % _a5_stage_image_count
+                )
+                return {
+                    'a5_stage_recall_smoke': {
+                        'images_per_rank': _a5_stage_image_count
+                    }
+                }
+            return {}
 
     predictions = _accumulate_predictions_from_multiple_gpus(results_dict)
     if not is_main_process():

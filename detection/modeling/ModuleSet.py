@@ -1805,6 +1805,25 @@ class ModuleSet(nn.Module):
                 features_w = self.cdfkd_feature_adapter(features_w)
             proposals_w, rpn_losses_w, _, _ = self.rpn_norm(images, features_w, img_metas, targets)
             dets_w, box_losses_w, _, _, _, _, _, obj_dets, _ = self.box_head_norm(features_w, proposals_w, img_metas, targets)
+            if os.environ.get(
+                    'SNORM_A5_STAGE_RECALL_DIAGNOSTIC', '0') == '1':
+                if (self.training or os.environ.get(
+                        '_SNORM_A5_STAGE_RECALL_DIAGNOSTIC_ALLOWED',
+                        '0') != '1'):
+                    raise RuntimeError(
+                        'A5 stage recall diagnostic requires authorized '
+                        'test-only evaluation'
+                    )
+                # rpn_norm returns the post-NMS/top-k list.  The exact same
+                # list is passed to box_head_norm above; there is no separate
+                # ROI proposal filtering stage in this detector.
+                self._a5_stage_recall_batch = {
+                    'rpn_post_nms_proposals': [
+                        proposal.detach().cpu()
+                        for proposal in proposals_w
+                    ],
+                    'roi_input_is_rpn_post_nms': True,
+                }
             dets_bb = None
             _utility_audit = (
                 os.environ.get('SNORM_STEP6_UTILITY_AUDIT', '0') == '1'

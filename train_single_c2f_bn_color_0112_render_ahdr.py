@@ -3724,6 +3724,96 @@ def main(det_cfg, args):
             'SNORM_INPUT_NORMALIZER must be legacy or asan, got %s'
             % _input_normalizer
         )
+    _a5_stage_recall_raw = os.environ.get(
+        'SNORM_A5_STAGE_RECALL_DIAGNOSTIC', '0'
+    ).strip()
+    if _a5_stage_recall_raw not in ('0', '1'):
+        raise ValueError(
+            'SNORM_A5_STAGE_RECALL_DIAGNOSTIC must be 0 or 1'
+        )
+    _a5_stage_recall = _a5_stage_recall_raw == '1'
+    if _a5_stage_recall:
+        if not args.test_only:
+            raise RuntimeError(
+                'A5-D1 stage recall diagnostic requires --test-only'
+            )
+        if _experiment_name != 'ASAN_A0':
+            raise RuntimeError(
+                'A5-D1 uses the formal ASAN_A0 inference path'
+            )
+        if _input_normalizer != 'asan':
+            raise RuntimeError(
+                'A5-D1 requires SNORM_INPUT_NORMALIZER=asan'
+            )
+        _a5_d1_threshold = float(os.environ.get(
+            'SNORM_A5_SMALL_AREA_THRESHOLD', '0.01'
+        ))
+        if (not math.isfinite(_a5_d1_threshold)
+                or _a5_d1_threshold <= 0.0
+                or _a5_d1_threshold > 1.0):
+            raise RuntimeError(
+                'SNORM_A5_SMALL_AREA_THRESHOLD must be in (0, 1]'
+            )
+        if (int(os.environ.get('SNORM_STEPS', '6')) != 6
+                or abs(float(os.environ.get(
+                    'SNORM_RES_W', '0.6')) - 0.6) > 1e-12
+                or os.environ.get('SNORM_STEP6_SRC', '5') != '5'
+                or abs(float(os.environ.get(
+                    'SNORM_EMA', '0.85')) - 0.85) > 1e-12
+                or os.environ.get('SNORM_ABLATION', 'full') != 'full'):
+            raise RuntimeError(
+                'A5-D1 requires formal fixed-Step6 inference settings'
+            )
+        _a5_d1_conflicts = []
+        for _a5_d1_name in (
+                'SNORM_ADAPTIVE_STEPS_V1',
+                'SNORM_ADAPTIVE_STEPS_V2',
+                'SNORM_SOURCE_D1_CALIBRATION_AUDIT',
+                'SNORM_ASAN_SOURCE_STEP_AUDIT',
+                'SNORM_STEP6_UTILITY_AUDIT',
+                'SNORM_STEP6_ORACLE_AUDIT',
+                'SNORM_STEP6_SIGNAL_AUDIT',
+                'SNORM_RAW_FRCNN_EVAL',
+                'SNORM_DETECTOR_ONLY_ABLATION',
+                'SNORM_ASAN_ONLY_ABLATION',
+                'SNORM_INFERENCE_AUDIT'):
+            if os.environ.get(_a5_d1_name, '0') != '0':
+                _a5_d1_conflicts.append(_a5_d1_name)
+        if int(os.environ.get(
+                'SNORM_INFERENCE_STEP_ABLATION', '0')) != 0:
+            _a5_d1_conflicts.append(
+                'SNORM_INFERENCE_STEP_ABLATION'
+            )
+        if _a5_d1_conflicts:
+            raise RuntimeError(
+                'A5-D1 conflicts with: %s'
+                % ', '.join(_a5_d1_conflicts)
+            )
+        if not args.resume:
+            raise RuntimeError(
+                'A5-D1 requires a fixed A5 detector checkpoint via --resume'
+            )
+        os.environ[
+            '_SNORM_A5_STAGE_RECALL_DIAGNOSTIC_ALLOWED'
+        ] = '1'
+        os.environ[
+            '_SNORM_A5_STAGE_RECALL_CHECKPOINT'
+        ] = os.path.abspath(args.resume)
+        print('[A5-D1] enabled: read-only Fog stage recall diagnostic')
+        print('[A5-D1] model output and VOC evaluation are unchanged')
+        print('[A5-D1] small area threshold = {}'.format(
+            _a5_d1_threshold
+        ))
+        print('[A5-D1] checkpoint = {}'.format(
+            os.path.abspath(args.resume)
+        ))
+    else:
+        os.environ.pop(
+            '_SNORM_A5_STAGE_RECALL_DIAGNOSTIC_ALLOWED', None
+        )
+        os.environ.pop(
+            '_SNORM_A5_STAGE_RECALL_CHECKPOINT', None
+        )
     try:
         _detector_only_ablation = int(os.environ.get(
             'SNORM_DETECTOR_ONLY_ABLATION', '0'
@@ -5251,6 +5341,23 @@ def main(det_cfg, args):
             _experiment = os.environ.get(
                 'SNORM_EXPERIMENT', 'E0'
             )
+            if _a5_stage_recall:
+                _diagnostic_checkpoint_experiment = checkpoint.get(
+                    'a5_experiment', 'ASAN_A5_DET_REFINE'
+                )
+                if (not checkpoint.get(
+                        'a5_detector_refinement', False)
+                        or _diagnostic_checkpoint_experiment not in (
+                            'ASAN_A5_DET_REFINE',
+                            'ASAN_A5_SMALL_OBJECT_REFINE')):
+                    raise RuntimeError(
+                        'A5-D1 requires an A5-0 or A5-1 detector checkpoint'
+                    )
+                print(
+                    '[A5-D1] checkpoint experiment = {}'.format(
+                        _diagnostic_checkpoint_experiment
+                    )
+                )
 
             if _detector_only_ablation:
                 _missing = set(_incompatible.missing_keys)
