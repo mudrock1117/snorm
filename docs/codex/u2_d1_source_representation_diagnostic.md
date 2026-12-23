@@ -58,12 +58,40 @@ RPN 返回的 post-NMS proposal 不携带其对应 dense-anchor logit 索引，�
 
 `SNORM_U2_D1_MAX_IMAGES=0` 表示完整 source；正整数表示仅取确定性顺序的前 N 张作调试。
 
-## 启动变量
+## 启动命令
+
+Smoke（确定性前 20 张）：
 
 ```bash
-SNORM_U2_D1_SOURCE_REP_DIAGNOSTIC=1
-SNORM_U2_D1_MAX_IMAGES=0
-SNORM_U2_D1_OUTPUT_DIR=./debug/city_2_foggy/U2_D1_SourceRepresentation
+CUDA_VISIBLE_DEVICES=1 \
+SNORM_EXPERIMENT=ASAN_A0 \
+SNORM_INPUT_NORMALIZER=identity \
+SNORM_U2_D1_SOURCE_REP_DIAGNOSTIC=1 \
+SNORM_U2_D1_MAX_IMAGES=20 \
+python train_single_c2f_bn_color_0112_render_ahdr.py \
+  --config-file configs/dbias/city_2_foggy/domain_det_s0_moe_bn_color_train800_test800.yaml \
+  --test-only \
+  --resume ./debug/city_2_foggy/ASAN_A5_DetRefine_sourceonly/a5_epoch_01.pth
 ```
+
+完整 clear-source：
+
+```bash
+CUDA_VISIBLE_DEVICES=1 \
+SNORM_EXPERIMENT=ASAN_A0 \
+SNORM_INPUT_NORMALIZER=identity \
+SNORM_U2_D1_SOURCE_REP_DIAGNOSTIC=1 \
+SNORM_U2_D1_MAX_IMAGES=0 \
+python train_single_c2f_bn_color_0112_render_ahdr.py \
+  --config-file configs/dbias/city_2_foggy/domain_det_s0_moe_bn_color_train800_test800.yaml \
+  --test-only \
+  --resume ./debug/city_2_foggy/ASAN_A5_DetRefine_sourceonly/a5_epoch_01.pth
+```
+
+可用 `SNORM_U2_D1_OUTPUT_DIR` 覆盖独立输出目录。
+
+## 解释边界
+
+P1–P6 同时更换 mem candidate 并推进 recurrent AHDR，因此 stepwise 变化只能描述为 combined candidate + recurrent effect，不能把某一步下降单独归因于递归次数。自动摘要仅按 P6-P0 small RPN@300 IoU50 差值报告证据强弱，并始终保留 P0–P6 完整轨迹，不宣称因果。
 
 该模式默认关闭；关闭时不捕获 P0–P6，不增加正常 forward 的计算或显存占用。
