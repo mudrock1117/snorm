@@ -5820,6 +5820,12 @@ def main(det_cfg, args):
                 _exp_wd == 'ASAN_A0'
                 and (_asan_no_lowlight or _asan_no_adverse_prior)):
             work_dir = os.path.join(work_dir, _work_suffix)
+        if (_exp_wd == 'ASAN_A0'
+                and _input_normalizer == 'identity'):
+            work_dir = os.path.abspath(
+                './debug/city_2_foggy/U1_AHDR_ONLY'
+            )
+            print('[U1 AUDIT] work_dir=%s' % work_dir)
 
         # Isolate CDFKD presets so checkpoints and evaluation logs do not mix.
         if _exp_wd == 'CDFKD':
