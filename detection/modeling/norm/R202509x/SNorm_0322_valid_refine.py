@@ -1410,6 +1410,22 @@ class SNorm(nn.Module):
             _asan_alpha_oracle_audit = (
                 os.environ.get('SNORM_ASAN_ALPHA_ORACLE_AUDIT', '0') == '1'
             )
+            _u2_d1_rep_diagnostic = (
+                os.environ.get(
+                    'SNORM_U2_D1_SOURCE_REP_DIAGNOSTIC', '0'
+                ) == '1'
+            )
+            if _u2_d1_rep_diagnostic:
+                if (self.training
+                        or self._input_normalizer != 'identity'
+                        or os.environ.get(
+                            '_SNORM_U2_D1_SOURCE_REP_DIAGNOSTIC_ALLOWED', '0'
+                        ) != '1'):
+                    raise RuntimeError(
+                        'U2-D1 representation diagnostic requires the '
+                        'explicit identity-normalized source-only '
+                        '--test-only authorization path'
+                    )
             if _asan_source_step_audit or _asan_alpha_oracle_audit:
                 if (self.training
                         or self._input_normalizer != 'asan'
@@ -1882,9 +1898,14 @@ class SNorm(nn.Module):
                 _step6_utility_step1 = (
                     output.detach() if _step6_reference_capture else None
                 )
+                _capture_u2_steps = bool(_u2_d1_rep_diagnostic)
                 _asan_source_step_outputs = (
                     {1: output.detach()}
                     if _asan_source_step_audit else None
+                )
+                _u2_d1_rep_outputs = (
+                    {0: save_im0.detach(), 1: output.detach()}
+                    if _capture_u2_steps else None
                 )
                 _asan_source_step_d1 = None
                 _asan_alpha_d1 = None
@@ -1961,6 +1982,8 @@ class SNorm(nn.Module):
                     output = _raw_render * _res_w + save_im0 * (1 - _res_w)
                     if _asan_source_step_audit:
                         _asan_source_step_outputs[2] = output.detach()
+                    if _capture_u2_steps:
+                        _u2_d1_rep_outputs[2] = output.detach()
                     if _inference_audit:
                         self._record_inference_audit(
                             _audit_sample_ids, 2, save_im0, _raw_render,
@@ -1980,6 +2003,8 @@ class SNorm(nn.Module):
                     output = _raw_render * _res_w + save_im0 * (1 - _res_w)
                     if _asan_source_step_audit:
                         _asan_source_step_outputs[3] = output.detach()
+                    if _capture_u2_steps:
+                        _u2_d1_rep_outputs[3] = output.detach()
                     if _inference_audit:
                         self._record_inference_audit(
                             _audit_sample_ids, 3, save_im0, _raw_render,
@@ -1999,6 +2024,8 @@ class SNorm(nn.Module):
                     output = _raw_render * _res_w + save_im0 * (1 - _res_w)
                     if _asan_source_step_audit:
                         _asan_source_step_outputs[4] = output.detach()
+                    if _capture_u2_steps:
+                        _u2_d1_rep_outputs[4] = output.detach()
                     if _inference_audit:
                         self._record_inference_audit(
                             _audit_sample_ids, 4, save_im0, _raw_render,
@@ -2018,6 +2045,8 @@ class SNorm(nn.Module):
                     output = _raw_render * _res_w + save_im0 * (1 - _res_w)
                     if _asan_source_step_audit:
                         _asan_source_step_outputs[5] = output.detach()
+                    if _capture_u2_steps:
+                        _u2_d1_rep_outputs[5] = output.detach()
                     if _adaptive_steps_v2:
                         _adaptive_v2_step5_output = output
                     if _step6_reference_capture:
@@ -2074,6 +2103,8 @@ class SNorm(nn.Module):
                     output = self._apply_structure_guidance(save_im0, output)
                     if _asan_source_step_audit:
                         _asan_source_step_outputs[6] = output.detach()
+                    if _capture_u2_steps:
+                        _u2_d1_rep_outputs[6] = output.detach()
                     if _adaptive_steps_v2:
                         _adaptive_v2_step6_output = output
                     if _step6_reference_capture:
@@ -2191,6 +2222,15 @@ class SNorm(nn.Module):
                 output_dict['asan_alpha_anchor'] = _asan_alpha_anchor
                 output_dict['asan_alpha_step6'] = output.detach()
                 output_dict['asan_alpha_d1'] = _asan_alpha_d1
+            if _u2_d1_rep_diagnostic:
+                if sorted(_u2_d1_rep_outputs.keys()) != list(range(0, 7)):
+                    raise RuntimeError(
+                        'U2-D1 diagnostic did not produce P0-P6'
+                    )
+                output_dict['u2_d1_rep_outputs'] = {
+                    step: self.norm_forward(candidate).detach()
+                    for step, candidate in _u2_d1_rep_outputs.items()
+                }
             if _asan_source_step_audit:
                 if sorted(_asan_source_step_outputs.keys()) != list(range(1, 7)):
                     raise RuntimeError(
