@@ -301,10 +301,18 @@ class SNorm(nn.Module):
         self._input_normalizer = os.environ.get(
             'SNORM_INPUT_NORMALIZER', 'legacy'
         ).strip().lower()
-        if self._input_normalizer not in ('legacy', 'asan'):
+        if self._input_normalizer not in ('legacy', 'asan', 'identity'):
             raise ValueError(
-                'SNORM_INPUT_NORMALIZER must be legacy or asan, got %s'
-                % self._input_normalizer
+                'SNORM_INPUT_NORMALIZER must be legacy, asan, or identity; '
+                'got %s' % self._input_normalizer
+            )
+        if (self._input_normalizer == 'identity'
+                and os.environ.get(
+                    '_SNORM_INPUT_NORMALIZER_IDENTITY_ALLOWED', '0'
+                ) != '1'):
+            raise RuntimeError(
+                'SNORM_INPUT_NORMALIZER=identity is reserved for the '
+                'explicit test-only U1 AHDR-only path'
             )
         self.asan = None
         if self._input_normalizer == 'asan':
@@ -699,6 +707,10 @@ class SNorm(nn.Module):
         self.alpha_bu.data.zero_()
 
     def _apply_input_normalizer(self, feats, legacy_ema=0.0):
+        if self._input_normalizer == 'identity':
+            # U1 strict ablation: no clamp, rescale, normalization, clone,
+            # detach, or other tensor transformation.
+            return feats
         if self._input_normalizer == 'legacy':
             return self.user_norm_v2(
                 feats, mode=0, kernel_sz_set=[1, 1],
