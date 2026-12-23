@@ -1179,6 +1179,300 @@ def _write_a5_stage_recall_diagnostic(
         )
     print('[A5-D1] JSON=%s' % path)
 
+
+def _u2_d1_distribution(values):
+    if not values:
+        return {
+            'count': 0, 'mean': 0.0, 'median': 0.0,
+            'p25': 0.0, 'p50': 0.0, 'p75': 0.0,
+        }
+    array = np.asarray(values, dtype=np.float64)
+    return {
+        'count': int(array.size),
+        'mean': float(array.mean()),
+        'median': float(np.median(array)),
+        'p25': float(np.percentile(array, 25)),
+        'p50': float(np.percentile(array, 50)),
+        'p75': float(np.percentile(array, 75)),
+    }
+
+
+def _u2_d1_group_summary(group):
+    total = len(group['best_iou'][1000])
+    result = {
+        'gt_count': int(total),
+        'rpn_recall': {},
+        'best_proposal_iou': _u2_d1_distribution(
+            group['best_iou'][1000]
+        ),
+        'best_proposal_iou_bins': {},
+        'features': {},
+    }
+    for topk in (100, 300, 1000):
+        values = group['best_iou'][topk]
+        result['rpn_recall'][str(topk)] = {
+            'iou50': (
+                float(sum(value >= 0.50 for value in values))
+                / len(values) if values else 0.0
+            ),
+            'iou75': (
+                float(sum(value >= 0.75 for value in values))
+                / len(values) if values else 0.0
+            ),
+        }
+    values = group['best_iou'][1000]
+    result['best_proposal_iou_bins'] = {
+        'lt_0.30': (
+            float(sum(value < 0.30 for value in values)) / total
+            if total else 0.0
+        ),
+        '0.30_to_0.50': (
+            float(sum(0.30 <= value < 0.50 for value in values)) / total
+            if total else 0.0
+        ),
+        '0.50_to_0.75': (
+            float(sum(0.50 <= value < 0.75 for value in values)) / total
+            if total else 0.0
+        ),
+        'ge_0.75': (
+            float(sum(value >= 0.75 for value in values)) / total
+            if total else 0.0
+        ),
+    }
+    for layer in (1, 2, 3):
+        layer_values = group['features'][layer]
+        result['features']['layer%d' % layer] = {
+            'cosine': _u2_d1_distribution(layer_values['cosine']),
+            'normalized_l1': _u2_d1_distribution(
+                layer_values['normalized_l1']
+            ),
+            'norm_ratio': _u2_d1_distribution(
+                layer_values['norm_ratio']
+            ),
+            'cell_count': _u2_d1_distribution(
+                layer_values['cells']
+            ),
+        }
+    return result
+
+
+def run_u2_d1_source_representation_diagnostic(
+        model, data_loader, device, output_dir, max_images=0):
+    dataset = data_loader.dataset
+    if dataset.dataset_name != 'bdd_daytime_clear_train':
+        raise RuntimeError(
+            'U2-D1 requires bdd_daytime_clear_train, got %s'
+            % dataset.dataset_name
+        )
+    if get_world_size() != 1:
+        raise RuntimeError('U2-D1 requires single-process evaluation')
+    if max_images < 0:
+        raise ValueError('SNORM_U2_D1_MAX_IMAGES must be >= 0')
+    model.eval()
+    for parameter in model.parameters():
+        parameter.requires_grad_(False)
+    model_inner = model.module if hasattr(model, 'module') else model
+    teacher = model_inner.teacher
+    threshold = float(os.environ.get(
+        'SNORM_A5_SMALL_AREA_THRESHOLD', '0.01'
+    ))
+    if abs(threshold - 0.01) > 1e-12:
+        raise RuntimeError(
+            'U2-D1 requires A5-D1 small-area threshold 0.01'
+        )
+
+    def _new_group():
+        return {
+            'best_iou': {100: [], 300: [], 1000: []},
+            'features': {
+                layer: {
+                    'cosine': [], 'normalized_l1': [],
+                    'norm_ratio': [], 'cells': [],
+                }
+                for layer in (1, 2, 3)
+            },
+        }
+
+    aggregates = {
+        rep: {'small': _new_group(), 'non_small': _new_group()}
+        for rep in range(0, 7)
+    }
+    image_count = 0
+    total_gt = 0
+    small_gt = 0
+    objectness = None
+    with torch.no_grad():
+        for batch in data_loader:
+            if max_images and image_count >= max_images:
+                break
+            images, img_metas, targets, _, _, _, _, _ = batch
+            if len(targets) != 1:
+                raise RuntimeError('U2-D1 requires batch size 1')
+            images = images.to(device)
+            model(images, img_metas, targets, moe_mode=7)
+            payload = getattr(
+                teacher, '_u2_d1_source_representation_batch', None
+            )
+            if payload is None:
+                raise RuntimeError(
+                    'U2-D1 model payload was not produced'
+                )
+            delattr(teacher, '_u2_d1_source_representation_batch')
+            objectness = payload['objectness']
+            proposals = payload['proposals']
+            feature_records = payload['feature_records']
+            gt_boxes = targets[0]['boxes']
+            if torch.is_tensor(gt_boxes):
+                gt_boxes = gt_boxes.detach().cpu().tolist()
+            img_width = float(img_metas[0]['img_shape'][0])
+            img_height = float(img_metas[0]['img_shape'][1])
+            image_area = max(img_width * img_height, 1.0)
+            groups = []
+            for box in gt_boxes:
+                box_area = max(
+                    0.0, float(box[2]) - float(box[0])
+                ) * max(0.0, float(box[3]) - float(box[1]))
+                group_name = (
+                    'small' if box_area / image_area <= threshold
+                    else 'non_small'
+                )
+                groups.append(group_name)
+                total_gt += 1
+                if group_name == 'small':
+                    small_gt += 1
+            for rep in range(0, 7):
+                proposal_boxes = proposals[rep][0].numpy().tolist()
+                for gt_index, gt_box in enumerate(gt_boxes):
+                    group = aggregates[rep][groups[gt_index]]
+                    for topk in (100, 300, 1000):
+                        group['best_iou'][topk].append(
+                            _a5_stage_max_iou(
+                                gt_box, proposal_boxes[:topk]
+                            )
+                        )
+                for record in feature_records[rep]:
+                    group = aggregates[rep][
+                        groups[record['gt_index']]
+                    ]
+                    layer_values = group['features'][record['layer']]
+                    for name in (
+                            'cosine', 'normalized_l1',
+                            'norm_ratio', 'cells'):
+                        layer_values[name].append(record[name])
+            image_count += 1
+            del payload, proposals, feature_records, images
+
+    representations = {}
+    for rep in range(0, 7):
+        representations['P%d' % rep] = {
+            group_name: _u2_d1_group_summary(
+                aggregates[rep][group_name]
+            )
+            for group_name in ('small', 'non_small')
+        }
+    p0 = representations['P0']['small']
+    p6 = representations['P6']['small']
+    delta_rpn300_iou50 = (
+        p6['rpn_recall']['300']['iou50']
+        - p0['rpn_recall']['300']['iou50']
+    )
+    delta_best_iou = (
+        p6['best_proposal_iou']['mean']
+        - p0['best_proposal_iou']['mean']
+    )
+    if delta_rpn300_iou50 <= -0.05:
+        evidence = (
+            'AHDR-associated small-object proposal degradation is '
+            'substantial on source data.'
+        )
+    elif abs(delta_rpn300_iou50) <= 0.01:
+        evidence = (
+            'P0 and P6 small-object proposal recall are close; the '
+            'evidence favors an intrinsic detector limitation.'
+        )
+    else:
+        evidence = (
+            'The source trajectory is mixed or modest; inspect '
+            'intermediate P1-P5 before attributing the gap.'
+        )
+    report = {
+        'schema_version': 'u2_d1_source_representation_v1',
+        'dataset': dataset.dataset_name,
+        'source_only': True,
+        'checkpoint': os.environ.get(
+            '_SNORM_U2_D1_CHECKPOINT', ''
+        ),
+        'commit': os.environ.get('_SNORM_U2_D1_COMMIT', 'unavailable'),
+        'max_images': int(max_images),
+        'processed_images': int(image_count),
+        'total_gt': int(total_gt),
+        'small_gt': int(small_gt),
+        'non_small_gt': int(total_gt - small_gt),
+        'small_definition': (
+            'box_area / (img_shape_width * img_shape_height) <= 0.01'
+        ),
+        'representations': representations,
+        'objectness': objectness,
+        'p6_minus_p0': {
+            'small_rpn300_iou50': float(delta_rpn300_iou50),
+            'small_best_proposal_iou_mean': float(delta_best_iou),
+        },
+        'evidence_summary': evidence,
+    }
+    os.makedirs(output_dir, exist_ok=True)
+    json_path = os.path.join(
+        output_dir, 'u2_d1_source_representation.json'
+    )
+    text_path = os.path.join(
+        output_dir, 'u2_d1_source_representation.txt'
+    )
+    with open(json_path, 'w') as handle:
+        json.dump(report, handle, indent=2, sort_keys=True)
+    lines = [
+        'U2-D1 Source-side AHDR Stepwise Small-object '
+        'Representation Diagnostic',
+        'dataset=%s images=%d gt=%d small=%d non_small=%d'
+        % (
+            dataset.dataset_name, image_count, total_gt,
+            small_gt, total_gt - small_gt,
+        ),
+        'objectness=%s' % objectness['status'],
+        '',
+    ]
+    for group_name in ('small', 'non_small'):
+        lines.append('[%s]' % group_name)
+        lines.append(
+            'Rep RPN300@50 RPN300@75 BestIoU '
+            'L1Cos L2Cos L3Cos'
+        )
+        for rep in range(0, 7):
+            summary = representations['P%d' % rep][group_name]
+            lines.append(
+                'P%d %.6f %.6f %.6f %.6f %.6f %.6f'
+                % (
+                    rep,
+                    summary['rpn_recall']['300']['iou50'],
+                    summary['rpn_recall']['300']['iou75'],
+                    summary['best_proposal_iou']['mean'],
+                    summary['features']['layer1']['cosine']['mean'],
+                    summary['features']['layer2']['cosine']['mean'],
+                    summary['features']['layer3']['cosine']['mean'],
+                )
+            )
+        lines.append('')
+    lines.extend([
+        '[P6-P0 small]',
+        'RPN300@50=%+.6f' % delta_rpn300_iou50,
+        'BestIoUMean=%+.6f' % delta_best_iou,
+        'Evidence=%s' % evidence,
+    ])
+    with open(text_path, 'w') as handle:
+        handle.write('\n'.join(lines) + '\n')
+    print('[U2-D1] JSON=%s' % json_path)
+    print('[U2-D1] TXT=%s' % text_path)
+    return report
+
+
 def evaluation(model, data_loaders, device, types=('coco',), output_dir='./evaluations/', iteration=None, viz=False):
     if not isinstance(data_loaders, (list, tuple)):
         data_loaders = (data_loaders,)
