@@ -56,6 +56,77 @@ def _gradient_energy(x):
     return dx + dy
 
 
+_CONTROLLED_SOURCE_STRESS_CONDITIONS = (
+    ('CLEAR', 'clear', 0.0),
+    ('BLUR_0.40', 'blur', 0.40),
+    ('BLUR_0.70', 'blur', 0.70),
+    ('BLUR_1.00', 'blur', 1.00),
+    ('DETAIL_0.90', 'detail', 0.90),
+    ('DETAIL_0.78', 'detail', 0.78),
+    ('DETAIL_0.65', 'detail', 0.65),
+    ('ATTEN_0.07', 'attenuation', 0.07),
+    ('ATTEN_0.14', 'attenuation', 0.14),
+    ('ATTEN_0.22', 'attenuation', 0.22),
+    ('CONTRAST_0.90', 'contrast', 0.90),
+    ('CONTRAST_0.81', 'contrast', 0.81),
+    ('CONTRAST_0.72', 'contrast', 0.72),
+)
+
+
+def controlled_source_stress_conditions():
+    """Return the immutable U2-D2 condition definitions."""
+    return tuple(_CONTROLLED_SOURCE_STRESS_CONDITIONS)
+
+
+def apply_controlled_source_stress(images, condition_name):
+    """Apply one deterministic U2-D2 primitive without reading GT."""
+    definitions = dict(
+        (name, (operation, strength))
+        for name, operation, strength
+        in _CONTROLLED_SOURCE_STRESS_CONDITIONS
+    )
+    if condition_name not in definitions:
+        raise ValueError(
+            'Unknown controlled source stress: %s' % condition_name
+        )
+    operation, strength = definitions[condition_name]
+    if operation == 'clear':
+        if not bool(torch.isfinite(images).all().item()):
+            raise FloatingPointError(
+                'Controlled source CLEAR input contains NaN/Inf'
+            )
+        return images
+    x = (images * 0.5 + 0.5).clamp(0, 1)
+    if operation == 'blur':
+        stressed = _blur(x, strength)
+    elif operation == 'detail':
+        if not 0.0 < strength < 1.0:
+            raise ValueError(
+                'U2-D2 detail suppression requires 0 < K < 1'
+            )
+        low = _blur(x, 1.0)
+        stressed = low + strength * (x - low)
+    elif operation == 'attenuation':
+        airlight = x.mean((2, 3), keepdim=True)
+        stressed = x + strength * (airlight - x)
+    elif operation == 'contrast':
+        channel_mean = x.mean((2, 3), keepdim=True)
+        stressed = (
+            (x - channel_mean) * strength + channel_mean
+        ).clamp(0, 1)
+    else:
+        raise RuntimeError(
+            'Unhandled controlled source stress operation: %s'
+            % operation
+        )
+    stressed = stressed.clamp(0, 1)
+    if not bool(torch.isfinite(stressed).all().item()):
+        raise FloatingPointError(
+            'Controlled source stress produced NaN/Inf'
+        )
+    return (stressed - 0.5) / 0.5
+
+
 class SourceAdaptiveDiversification(object):
     """Operate in [0,1] image space; input/output use configured normalization."""
 
