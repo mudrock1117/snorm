@@ -1722,6 +1722,184 @@ class ModuleSet(nn.Module):
                     'endpoint_errors': endpoint_errors,
                 }
                 return final_outputs
+            if os.environ.get(
+                    'SNORM_U2_D1_SOURCE_REP_DIAGNOSTIC', '0') == '1':
+                if (self.training or os.environ.get(
+                        '_SNORM_U2_D1_SOURCE_REP_DIAGNOSTIC_ALLOWED', '0'
+                ) != '1'):
+                    raise RuntimeError(
+                        'U2-D1 representation diagnostic is source-only '
+                        'test/eval'
+                    )
+                rep_outputs = feat_dict.pop(
+                    'u2_d1_rep_outputs', None
+                )
+                if (rep_outputs is None
+                        or sorted(rep_outputs.keys()) != list(range(0, 7))):
+                    raise RuntimeError(
+                        'U2-D1 representation candidates P0-P6 are '
+                        'incomplete'
+                    )
+                if targets is None or len(targets) != 1:
+                    raise RuntimeError(
+                        'U2-D1 diagnostic requires batch size 1 with GT'
+                    )
+                img_width = float(img_metas[0]['img_shape'][0])
+                img_height = float(img_metas[0]['img_shape'][1])
+                gt_boxes = targets[0]['boxes'].detach().cpu().tolist()
+                proposal_sets = {}
+                feature_records = {}
+                reference_features = None
+                dets_w = None
+                rpn_losses_w = None
+                box_losses_w = None
+                features_w = None
+
+                def _u2_region_records(rep_index, layers):
+                    records = []
+                    for layer_index, current_feature in enumerate(layers, 1):
+                        reference_feature = reference_features[layer_index - 1]
+                        feature_h = int(current_feature.shape[-2])
+                        feature_w = int(current_feature.shape[-1])
+                        for gt_index, box in enumerate(gt_boxes):
+                            x1 = max(0, min(
+                                feature_w - 1,
+                                int(math.floor(
+                                    float(box[0]) * feature_w / img_width
+                                )),
+                            ))
+                            y1 = max(0, min(
+                                feature_h - 1,
+                                int(math.floor(
+                                    float(box[1]) * feature_h / img_height
+                                )),
+                            ))
+                            x2 = max(
+                                x1 + 1,
+                                min(
+                                    feature_w,
+                                    int(math.ceil(
+                                        float(box[2]) * feature_w / img_width
+                                    )),
+                                ),
+                            )
+                            y2 = max(
+                                y1 + 1,
+                                min(
+                                    feature_h,
+                                    int(math.ceil(
+                                        float(box[3]) * feature_h / img_height
+                                    )),
+                                ),
+                            )
+                            current_region = current_feature[
+                                0, :, y1:y2, x1:x2
+                            ].reshape(1, -1)
+                            reference_region = reference_feature[
+                                0, :, y1:y2, x1:x2
+                            ].reshape(1, -1)
+                            if rep_index == 0:
+                                cosine = 1.0
+                                normalized_l1 = 0.0
+                                norm_ratio = 1.0
+                            else:
+                                cosine = float(F.cosine_similarity(
+                                    current_region, reference_region,
+                                    dim=1, eps=1e-8,
+                                ).item())
+                                normalized_l1 = float(
+                                    (current_region - reference_region)
+                                    .abs().mean().item()
+                                    / (
+                                        reference_region.abs().mean().item()
+                                        + 1e-8
+                                    )
+                                )
+                                norm_ratio = float(
+                                    current_region.norm().item()
+                                    / (
+                                        reference_region.norm().item()
+                                        + 1e-8
+                                    )
+                                )
+                            records.append({
+                                'gt_index': int(gt_index),
+                                'layer': int(layer_index),
+                                'cosine': cosine,
+                                'normalized_l1': normalized_l1,
+                                'norm_ratio': norm_ratio,
+                                'cells': int(
+                                    (x2 - x1) * (y2 - y1)
+                                ),
+                            })
+                    return records
+
+                with torch.no_grad():
+                    for rep_index in range(0, 7):
+                        candidate = rep_outputs.pop(rep_index)
+                        stem = self.backbone_0(candidate)
+                        layer1 = self.backbone_1(stem)
+                        layer2 = self.backbone_2(layer1)
+                        layer3 = self.backbone_3(layer2)
+                        layers = (layer1, layer2, layer3)
+                        if rep_index == 0:
+                            reference_features = tuple(
+                                feature.detach() for feature in layers
+                            )
+                        feature_records[rep_index] = (
+                            _u2_region_records(rep_index, layers)
+                        )
+                        proposals, candidate_rpn_losses, _, _ = (
+                            self.rpn_norm(
+                                images, layer3, img_metas, targets
+                            )
+                        )
+                        proposal_sets[rep_index] = [
+                            proposal.detach().cpu()
+                            for proposal in proposals
+                        ]
+                        if rep_index == 6:
+                            candidate_dets, candidate_box_losses, _, _, _, _, _, _, _ = (
+                                self.box_head_norm(
+                                    layer3, proposals, img_metas, targets,
+                                    results_parameters=results_parameters,
+                                    test_exm=test_exm,
+                                )
+                            )
+                            dets_w = candidate_dets
+                            rpn_losses_w = candidate_rpn_losses
+                            box_losses_w = candidate_box_losses
+                            features_w = layer3
+                        else:
+                            del stem, layer1, layer2, layer3, layers
+                            del proposals
+                    del reference_features
+                self._u2_d1_source_representation_batch = {
+                    'proposals': proposal_sets,
+                    'feature_records': feature_records,
+                    'objectness': {
+                        'status': (
+                            'NOT_AVAILABLE_WITHOUT_INTRUSIVE_CHANGE'
+                        ),
+                        'reason': (
+                            'post-NMS proposals are not returned with '
+                            'their source dense-anchor logits'
+                        ),
+                    },
+                }
+                outputs['dets_wo'] = None
+                outputs['dets_w'] = dets_w
+                outputs['features_wo'] = None
+                outputs['features_w'] = features_w
+                outputs['features_norm'] = features_norm
+                outputs['rpn_losses_wo'] = None
+                outputs['box_losses_wo'] = None
+                outputs['rpn_losses_w'] = rpn_losses_w
+                outputs['box_losses_w'] = box_losses_w
+                outputs['features_prev'] = features_prev
+                outputs['feat_dict'] = feat_dict
+                return outputs
+
             if os.environ.get('SNORM_ASAN_SOURCE_STEP_AUDIT', '0') == '1':
                 if (self.training or os.environ.get(
                         '_SNORM_ASAN_SOURCE_STEP_AUDIT_ALLOWED', '0') != '1'):
