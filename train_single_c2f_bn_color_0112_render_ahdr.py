@@ -394,6 +394,7 @@ from detection.data.source_diversification import SourceAdaptiveDiversification
 from detection.engine.eval import (
     evaluation, run_asan_alpha_oracle_audit,
     run_asan_source_step_audit,
+    run_u2_d1_source_representation_diagnostic,
 )
 from detection.modeling.build import build_detectors
 from detection.utils import dist_utils
@@ -3657,6 +3658,85 @@ def main(det_cfg, args):
         )
 
     try:
+        _u2_d1_source_rep_diagnostic = int(os.environ.get(
+            'SNORM_U2_D1_SOURCE_REP_DIAGNOSTIC', '0'
+        ))
+    except ValueError:
+        raise ValueError(
+            'SNORM_U2_D1_SOURCE_REP_DIAGNOSTIC must be 0 or 1'
+        )
+    if _u2_d1_source_rep_diagnostic not in (0, 1):
+        raise ValueError(
+            'SNORM_U2_D1_SOURCE_REP_DIAGNOSTIC must be 0 or 1'
+        )
+    _u2_d1_max_images = int(os.environ.get(
+        'SNORM_U2_D1_MAX_IMAGES', '0'
+    ))
+    if _u2_d1_max_images < 0:
+        raise ValueError('SNORM_U2_D1_MAX_IMAGES must be >= 0')
+    if _u2_d1_source_rep_diagnostic:
+        if not args.test_only:
+            raise RuntimeError(
+                'U2-D1 source representation diagnostic requires '
+                '--test-only'
+            )
+        if os.environ.get('SNORM_EXPERIMENT', 'E0') != 'ASAN_A0':
+            raise RuntimeError('U2-D1 requires SNORM_EXPERIMENT=ASAN_A0')
+        if os.environ.get(
+                'SNORM_INPUT_NORMALIZER', 'legacy'
+        ).strip().lower() != 'identity':
+            raise RuntimeError(
+                'U2-D1 requires SNORM_INPUT_NORMALIZER=identity'
+            )
+        if (int(os.environ.get('SNORM_STEPS', '6')) != 6
+                or abs(float(os.environ.get(
+                    'SNORM_RES_W', '0.6')) - 0.6) > 1e-12
+                or os.environ.get('SNORM_STEP6_SRC', '5') != '5'
+                or abs(float(os.environ.get(
+                    'SNORM_EMA', '0.85')) - 0.85) > 1e-12
+                or os.environ.get('SNORM_ABLATION', 'full') != 'full'):
+            raise RuntimeError(
+                'U2-D1 requires formal fixed AHDR Step1-6 settings'
+            )
+        _u2_conflicts = []
+        for _u2_name in (
+                'SNORM_ADAPTIVE_STEPS_V1',
+                'SNORM_ADAPTIVE_STEPS_V2',
+                'SNORM_SOURCE_D1_CALIBRATION_AUDIT',
+                'SNORM_ASAN_SOURCE_STEP_AUDIT',
+                'SNORM_ASAN_ALPHA_ORACLE_AUDIT',
+                'SNORM_STEP6_UTILITY_AUDIT',
+                'SNORM_STEP6_ORACLE_AUDIT',
+                'SNORM_STEP6_SIGNAL_AUDIT',
+                'SNORM_RAW_FRCNN_EVAL',
+                'SNORM_DETECTOR_ONLY_ABLATION',
+                'SNORM_ASAN_SOURCE_STEP_AUDIT'):
+            if os.environ.get(_u2_name, '0') != '0':
+                _u2_conflicts.append(_u2_name)
+        if int(os.environ.get(
+                'SNORM_INFERENCE_STEP_ABLATION', '0')) != 0:
+            _u2_conflicts.append('SNORM_INFERENCE_STEP_ABLATION')
+        if _u2_conflicts:
+            raise RuntimeError(
+                'U2-D1 conflicts with: %s'
+                % ', '.join(sorted(set(_u2_conflicts)))
+            )
+        if dist_utils.get_world_size() != 1:
+            raise RuntimeError('U2-D1 requires single-process evaluation')
+        os.environ[
+            '_SNORM_U2_D1_SOURCE_REP_DIAGNOSTIC_ALLOWED'
+        ] = '1'
+        print('[U2-D1] source_only=True')
+        print('[U2-D1] dataset=bdd_daytime_clear_train')
+        print('[U2-D1] target loaders=DISABLED')
+        print('[U2-D1] representations=P0,P1,P2,P3,P4,P5,P6')
+        print('[U2-D1] detector=frozen ResNet101 + rpn_norm')
+    else:
+        os.environ.pop(
+            '_SNORM_U2_D1_SOURCE_REP_DIAGNOSTIC_ALLOWED', None
+        )
+
+    try:
         _raw_frcnn_eval = int(os.environ.get(
             'SNORM_RAW_FRCNN_EVAL', '0'
         ))
@@ -4938,8 +5018,27 @@ def main(det_cfg, args):
     source_calibration_loader = None
     source_step_audit_loader = None
     alpha_oracle_audit_loader = None
+    u2_d1_representation_loader = None
     test_loaders = None
-    if _source_d1_calibration_audit:
+    if _u2_d1_source_rep_diagnostic:
+        source_loaders = build_data_loaders(
+            ['bdd_daytime_clear_train'],
+            transforms=det_cfg.INPUT.TRANSFORMS_TEST,
+            is_train=False,
+            distributed=False,
+            num_workers=0,
+        )
+        if len(source_loaders) != 1:
+            raise RuntimeError(
+                'U2-D1 requires exactly one source loader'
+            )
+        u2_d1_representation_loader = source_loaders[0]
+        if u2_d1_representation_loader.dataset.dataset_name != (
+                'bdd_daytime_clear_train'):
+            raise RuntimeError(
+                'U2-D1 target loader construction detected'
+            )
+    elif _source_d1_calibration_audit:
         source_loaders = build_data_loaders(
             ['bdd_daytime_clear_train'],
             transforms=det_cfg.INPUT.TRANSFORMS_TEST,
@@ -5189,6 +5288,8 @@ def main(det_cfg, args):
         ).decode('utf-8').strip()
     except Exception:
         _git_sha = 'unavailable'
+    if _u2_d1_source_rep_diagnostic:
+        os.environ['_SNORM_U2_D1_COMMIT'] = _git_sha
     _fixed_e2_checkpoint = (
         '/home/ubuntu/hdx/snorm_E2_repro/debug/city_2_foggy/'
         's0_dbias_color_E2_zdh_parallel/E2/best.pth'
@@ -5201,6 +5302,19 @@ def main(det_cfg, args):
         './debug/city_2_foggy/'
         'E2_R1_head_refine_lr5e6/E1/best.pth'
     )
+    if _u2_d1_source_rep_diagnostic:
+        _u2_expected_checkpoint = os.path.abspath(
+            './debug/city_2_foggy/'
+            'ASAN_A5_DetRefine_sourceonly/a5_epoch_01.pth'
+        )
+        if os.path.abspath(_load_path or '') != _u2_expected_checkpoint:
+            raise RuntimeError(
+                'U2-D1 requires the fixed A5-0 checkpoint: %s'
+                % _u2_expected_checkpoint
+            )
+        os.environ['_SNORM_U2_D1_CHECKPOINT'] = (
+            _u2_expected_checkpoint
+        )
     if (_asan_no_lowlight or _asan_no_adverse_prior
             ) and _asan_a0_training:
         _asan_prior_ablation_name = (
@@ -5963,7 +6077,19 @@ def main(det_cfg, args):
             else:
                 print('[D1] no historical best found')
     if args.test_only:
-        if _source_d1_calibration_audit:
+        if _u2_d1_source_rep_diagnostic:
+            run_u2_d1_source_representation_diagnostic(
+                model_det,
+                u2_d1_representation_loader,
+                device,
+                os.environ.get(
+                    'SNORM_U2_D1_OUTPUT_DIR',
+                    './debug/city_2_foggy/'
+                    'U2_D1_SourceRepresentation',
+                ),
+                max_images=_u2_d1_max_images,
+            )
+        elif _source_d1_calibration_audit:
             _run_source_d1_calibration(
                 model_without_ddp,
                 source_calibration_loader,
