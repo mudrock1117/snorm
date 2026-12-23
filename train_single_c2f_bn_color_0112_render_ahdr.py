@@ -3719,10 +3719,71 @@ def main(det_cfg, args):
     _input_normalizer = os.environ.get(
         'SNORM_INPUT_NORMALIZER', 'legacy'
     ).strip().lower()
-    if _input_normalizer not in ('legacy', 'asan'):
+    if _input_normalizer not in ('legacy', 'asan', 'identity'):
         raise ValueError(
-            'SNORM_INPUT_NORMALIZER must be legacy or asan, got %s'
-            % _input_normalizer
+            'SNORM_INPUT_NORMALIZER must be legacy, asan, or identity; '
+            'got %s' % _input_normalizer
+        )
+    if _input_normalizer == 'identity':
+        if not args.test_only:
+            raise RuntimeError(
+                'SNORM_INPUT_NORMALIZER=identity requires --test-only'
+            )
+        if _experiment_name != 'ASAN_A0':
+            raise RuntimeError(
+                'U1 AHDR-only requires SNORM_EXPERIMENT=ASAN_A0'
+            )
+        if (int(os.environ.get('SNORM_STEPS', '6')) != 6
+                or abs(float(os.environ.get(
+                    'SNORM_RES_W', '0.6')) - 0.6) > 1e-12
+                or os.environ.get('SNORM_STEP6_SRC', '5') != '5'
+                or abs(float(os.environ.get(
+                    'SNORM_EMA', '0.85')) - 0.85) > 1e-12
+                or os.environ.get('SNORM_ABLATION', 'full') != 'full'):
+            raise RuntimeError(
+                'U1 AHDR-only requires formal fixed-Step6 settings'
+            )
+        _u1_conflicts = []
+        if _adaptive_steps_v1:
+            _u1_conflicts.append('SNORM_ADAPTIVE_STEPS_V1')
+        if _adaptive_steps_v2:
+            _u1_conflicts.append('SNORM_ADAPTIVE_STEPS_V2')
+        if _inference_ablation_steps != 0:
+            _u1_conflicts.append('SNORM_INFERENCE_STEP_ABLATION')
+        if _source_d1_calibration_audit:
+            _u1_conflicts.append('SNORM_SOURCE_D1_CALIBRATION_AUDIT')
+        if _asan_source_step_audit:
+            _u1_conflicts.append('SNORM_ASAN_SOURCE_STEP_AUDIT')
+        if _step6_utility_audit:
+            _u1_conflicts.append('SNORM_STEP6_UTILITY_AUDIT')
+        if _step6_oracle_audit:
+            _u1_conflicts.append('SNORM_STEP6_ORACLE_AUDIT')
+        if _step6_signal_audit:
+            _u1_conflicts.append('SNORM_STEP6_SIGNAL_AUDIT')
+        if _raw_frcnn_eval:
+            _u1_conflicts.append('SNORM_RAW_FRCNN_EVAL')
+        if os.environ.get('SNORM_INFERENCE_AUDIT', '0') == '1':
+            _u1_conflicts.append('SNORM_INFERENCE_AUDIT')
+        if _lambda_stat_ablation is not None:
+            _u1_conflicts.append('SNORM_LAMBDA_STAT_ABLATION')
+        if _o1_o5_blend_alpha is not None:
+            _u1_conflicts.append('SNORM_O1_O5_BLEND_ABLATION')
+        if os.environ.get(
+                'SNORM_A5_STAGE_RECALL_DIAGNOSTIC', '0') != '0':
+            _u1_conflicts.append('SNORM_A5_STAGE_RECALL_DIAGNOSTIC')
+        if _u1_conflicts:
+            raise RuntimeError(
+                'U1 AHDR-only conflicts with: %s'
+                % ', '.join(_u1_conflicts)
+            )
+        os.environ['_SNORM_INPUT_NORMALIZER_IDENTITY_ALLOWED'] = '1'
+        if dist_utils.is_main_process():
+            print('[U1 AUDIT] input_normalizer=identity')
+            print('[U1 AUDIT] ASAN=NOT_INSTANTIATED/NOT_LOADED')
+            print('[U1 AUDIT] AHDR steps=6 res_w=0.6 step6_src=5 ema=0.85')
+    else:
+        os.environ.pop(
+            '_SNORM_INPUT_NORMALIZER_IDENTITY_ALLOWED', None
         )
     _a5_stage_recall_raw = os.environ.get(
         'SNORM_A5_STAGE_RECALL_DIAGNOSTIC', '0'
@@ -4748,7 +4809,8 @@ def main(det_cfg, args):
                 print('frozen backbone = True')
                 print('clean/transformed balance = 1:1')
 
-    if _asan_a0 or _a5 or _input_normalizer == 'asan':
+    if (_input_normalizer == 'asan'
+            or _asan_a0_training or _a5):
         _asan_debug_sync = os.environ.get(
             'SNORM_ASAN_DEBUG_SYNC', '0'
         ).strip()
@@ -5451,11 +5513,13 @@ def main(det_cfg, args):
                 )
 
             elif _experiment == 'ASAN_A0':
-                _asan_missing = set(
-                    'teacher.proj_norm.asan.' + name
-                    for name in
-                    model_without_ddp.teacher.proj_norm.asan.state_dict().keys()
-                )
+                _asan_missing = set()
+                if model_without_ddp.teacher.proj_norm.asan is not None:
+                    _asan_missing = set(
+                        'teacher.proj_norm.asan.' + name
+                        for name in
+                        model_without_ddp.teacher.proj_norm.asan.state_dict().keys()
+                    )
                 _asan_optional_legacy = {
                     'teacher.proj_norm.d4_adapter.0.weight',
                     'teacher.proj_norm.d4_adapter.0.bias',
@@ -5641,7 +5705,8 @@ def main(det_cfg, args):
                 '[RAW FRCNN EVAL] checkpoint groups verified: '
                 'backbone_0..3 / rpn_eval / box_head_eval'
             )
-        if (_asan_a0 and args.test_only) or _a5_training:
+        if ((_asan_a0 and args.test_only
+                and _input_normalizer == 'asan') or _a5_training):
             _asan_checkpoint_path = os.environ.get(
                 'SNORM_ASAN_CHECKPOINT', ''
             ).strip()
