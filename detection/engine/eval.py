@@ -16,6 +16,10 @@ from detection import utils
 from detection.engine import error_audit
 from detection.data.evaluations import coco_evaluation, voc_evaluation
 from detection.data.transforms import de_normalize
+from detection.data.source_diversification import (
+    apply_controlled_source_stress,
+    controlled_source_stress_conditions,
+)
 from detection.layers.mask_ops import paste_masks_in_image
 from detection.utils import colormap
 from detection.utils.dist_utils import is_main_process, all_gather, get_world_size
@@ -1254,6 +1258,421 @@ def _u2_d1_group_summary(group):
             ),
         }
     return result
+
+
+
+def run_u2_d2_source_stress_diagnostic(
+        model, data_loader, device, output_dir, max_images=0):
+    dataset = data_loader.dataset
+    if dataset.dataset_name != 'bdd_daytime_clear_train':
+        raise RuntimeError(
+            'U2-D2 requires bdd_daytime_clear_train, got %s'
+            % dataset.dataset_name
+        )
+    if get_world_size() != 1:
+        raise RuntimeError('U2-D2 requires single-process evaluation')
+    if max_images < 0:
+        raise ValueError('SNORM_U2_D2_MAX_IMAGES must be >= 0')
+    model.eval()
+    for parameter in model.parameters():
+        parameter.requires_grad_(False)
+    model_inner = model.module if hasattr(model, 'module') else model
+    teacher = model_inner.teacher
+    conditions = controlled_source_stress_conditions()
+    if len(conditions) != 13:
+        raise RuntimeError('U2-D2 requires exactly 13 conditions')
+
+    def _new_group():
+        return {
+            'best_iou': {100: [], 300: [], 1000: []},
+            'features': {
+                layer: {
+                    'cosine': [], 'normalized_l1': [],
+                    'norm_ratio': [], 'cells': [],
+                }
+                for layer in (1, 2, 3)
+            },
+        }
+
+    aggregates = dict(
+        (name, {'small': _new_group(), 'non_small': _new_group()})
+        for name, _, _ in conditions
+    )
+    proposal_counts = dict((name, []) for name, _, _ in conditions)
+    image_count = 0
+    total_gt = 0
+    small_gt = 0
+    small_threshold = 0.01
+
+    with torch.no_grad():
+        for batch in data_loader:
+            if max_images and image_count >= max_images:
+                break
+            images, img_metas, targets, _, _, _, _, _ = batch
+            if len(targets) != 1 or images.shape[0] != 1:
+                raise RuntimeError('U2-D2 requires batch size 1')
+            images = images.to(device)
+            img_width = float(img_metas[0]['img_shape'][0])
+            img_height = float(img_metas[0]['img_shape'][1])
+            image_area = max(img_width * img_height, 1.0)
+            gt_boxes = targets[0]['boxes']
+            if torch.is_tensor(gt_boxes):
+                gt_boxes = gt_boxes.detach().cpu().tolist()
+            groups = []
+            for box in gt_boxes:
+                box_area = max(
+                    0.0, float(box[2]) - float(box[0])
+                ) * max(0.0, float(box[3]) - float(box[1]))
+                group_name = (
+                    'small'
+                    if box_area / image_area <= small_threshold
+                    else 'non_small'
+                )
+                groups.append(group_name)
+                total_gt += 1
+                if group_name == 'small':
+                    small_gt += 1
+
+            valid_mask = torch.zeros_like(images[:, :1])
+            valid_mask[:, :, :int(img_height), :int(img_width)] = 1.0
+            for condition_name, _, _ in conditions:
+                stressed = apply_controlled_source_stress(
+                    images, condition_name
+                )
+                stressed = (
+                    stressed * valid_mask
+                    + images * (1.0 - valid_mask)
+                )
+                features_prev = teacher.prev_norm(stressed)
+                p6, feat_dict = teacher.dist_prog(
+                    features_prev.detach(), targets, stride=8,
+                    domain='source', moe_mode=7,
+                )
+                features = teacher.back_norm_w_snorm(p6)
+                proposals, _, _, _ = teacher.rpn_norm(
+                    stressed, features, img_metas, targets
+                )
+                proposal_boxes = proposals[0].detach().cpu().tolist()
+                proposal_counts[condition_name].append(
+                    len(proposal_boxes)
+                )
+                for gt_index, gt_box in enumerate(gt_boxes):
+                    group = aggregates[condition_name][groups[gt_index]]
+                    for topk in (100, 300, 1000):
+                        group['best_iou'][topk].append(
+                            _a5_stage_max_iou(
+                                gt_box, proposal_boxes[:topk]
+                            )
+                        )
+                del stressed, features_prev, p6, feat_dict
+                del features, proposals, proposal_boxes
+            del valid_mask, images
+            image_count += 1
+
+    summaries = {}
+    for condition_name, operation, strength in conditions:
+        summaries[condition_name] = {
+            'operation': operation,
+            'strength': float(strength),
+            'small': _u2_d1_group_summary(
+                aggregates[condition_name]['small']
+            ),
+            'non_small': _u2_d1_group_summary(
+                aggregates[condition_name]['non_small']
+            ),
+            'available_post_nms_proposals': {
+                'min': int(min(proposal_counts[condition_name]))
+                if proposal_counts[condition_name] else 0,
+                'max': int(max(proposal_counts[condition_name]))
+                if proposal_counts[condition_name] else 0,
+                'mean': (
+                    float(np.mean(proposal_counts[condition_name]))
+                    if proposal_counts[condition_name] else 0.0
+                ),
+                'note': (
+                    'RPN@1000 uses all available post-NMS proposals; '
+                    'the configured maximum is 300.'
+                ),
+            },
+        }
+
+    clear = summaries['CLEAR']
+    for condition_name, _, _ in conditions:
+        condition = summaries[condition_name]
+        condition['delta_from_clear'] = {}
+        for group_name in ('small', 'non_small'):
+            current = condition[group_name]
+            reference = clear[group_name]
+            condition['delta_from_clear'][group_name] = {
+                'rpn300_iou50': (
+                    current['rpn_recall']['300']['iou50']
+                    - reference['rpn_recall']['300']['iou50']
+                ),
+                'rpn300_iou75': (
+                    current['rpn_recall']['300']['iou75']
+                    - reference['rpn_recall']['300']['iou75']
+                ),
+                'best_iou_mean': (
+                    current['best_proposal_iou']['mean']
+                    - reference['best_proposal_iou']['mean']
+                ),
+            }
+        small_delta = condition['delta_from_clear']['small']
+        non_small_delta = condition[
+            'delta_from_clear']['non_small']
+        small_drop50 = -small_delta['rpn300_iou50']
+        non_small_drop50 = -non_small_delta['rpn300_iou50']
+        small_drop75 = -small_delta['rpn300_iou75']
+        non_small_drop75 = -non_small_delta['rpn300_iou75']
+        condition['selectivity'] = {
+            'small_drop50': float(small_drop50),
+            'non_small_drop50': float(non_small_drop50),
+            'selective_drop50': float(
+                small_drop50 - max(non_small_drop50, 0.0)
+            ),
+            'small_drop75': float(small_drop75),
+            'non_small_drop75': float(non_small_drop75),
+            'selective_drop75': float(
+                small_drop75 - max(non_small_drop75, 0.0)
+            ),
+        }
+
+    reference = {
+        'num_images': 1000,
+        'num_gt': 13570,
+        'num_small_gt': 11311,
+        'num_non_small_gt': 2259,
+        'small': {
+            'rpn300_iou50': 0.791354,
+            'rpn300_iou75': 0.486606,
+            'best_iou_mean': 0.671634,
+        },
+        'non_small': {
+            'rpn300_iou50': 1.000000,
+            'rpn300_iou75': 0.986720,
+            'best_iou_mean': 0.904798,
+        },
+    }
+    clear_check = {
+        'reference': reference,
+        'status': 'NOT_APPLICABLE_REQUIRES_1000_IMAGES',
+        'tolerance': 1e-5,
+        'deltas': {},
+    }
+    if image_count == 1000:
+        clear_check['deltas'] = {
+            'small_rpn300_iou50': (
+                clear['small']['rpn_recall']['300']['iou50']
+                - reference['small']['rpn300_iou50']
+            ),
+            'small_rpn300_iou75': (
+                clear['small']['rpn_recall']['300']['iou75']
+                - reference['small']['rpn300_iou75']
+            ),
+            'small_best_iou': (
+                clear['small']['best_proposal_iou']['mean']
+                - reference['small']['best_iou_mean']
+            ),
+            'non_small_rpn300_iou50': (
+                clear['non_small']['rpn_recall']['300']['iou50']
+                - reference['non_small']['rpn300_iou50']
+            ),
+            'non_small_rpn300_iou75': (
+                clear['non_small']['rpn_recall']['300']['iou75']
+                - reference['non_small']['rpn300_iou75']
+            ),
+            'non_small_best_iou': (
+                clear['non_small']['best_proposal_iou']['mean']
+                - reference['non_small']['best_iou_mean']
+            ),
+        }
+        counts_match = (
+            total_gt == reference['num_gt']
+            and small_gt == reference['num_small_gt']
+            and total_gt - small_gt == reference['num_non_small_gt']
+        )
+        metrics_match = all(
+            abs(value) <= clear_check['tolerance']
+            for value in clear_check['deltas'].values()
+        )
+        clear_check['status'] = (
+            'PASS' if counts_match and metrics_match else 'FAIL'
+        )
+        clear_check['counts_match'] = bool(counts_match)
+
+    ranked = sorted(
+        (
+            (name, summaries[name]['selectivity']['selective_drop50'])
+            for name, _, _ in conditions if name != 'CLEAR'
+        ),
+        key=lambda item: item[1],
+        reverse=True,
+    )
+    top_candidates = [
+        {'condition': name, 'selective_drop50': float(score)}
+        for name, score in ranked
+    ]
+    if clear_check['status'] == 'FAIL':
+        top_candidates = []
+
+    rpn_cfg = teacher.rpn_norm.cfg.MODEL.RPN
+    severity_order = {
+        'BLUR': ['BLUR_0.40', 'BLUR_0.70', 'BLUR_1.00'],
+        'DETAIL_SUPPRESS': [
+            'DETAIL_0.90', 'DETAIL_0.78', 'DETAIL_0.65'
+        ],
+        'ATTENUATION': [
+            'ATTEN_0.07', 'ATTEN_0.14', 'ATTEN_0.22'
+        ],
+        'CONTRAST_REDUCTION': [
+            'CONTRAST_0.90', 'CONTRAST_0.81',
+            'CONTRAST_0.72'
+        ],
+    }
+    report = {
+        'experiment': 'U2-D2 Source-only Controlled Adverse Stress',
+        'git_sha': os.environ.get('_SNORM_U2_D2_COMMIT', 'unavailable'),
+        'dataset': dataset.dataset_name,
+        'checkpoint': os.environ.get('_SNORM_U2_D2_CHECKPOINT', ''),
+        'num_images': int(image_count),
+        'num_gt': int(total_gt),
+        'num_small_gt': int(small_gt),
+        'num_non_small_gt': int(total_gt - small_gt),
+        'small_area_threshold': float(small_threshold),
+        'input_normalizer': 'identity',
+        'asan_state': 'ABSENT_NOT_LOADED',
+        'ahdr': {
+            'steps': 6, 'res_w': 0.6,
+            'step6_src': 5, 'ema': 0.85,
+            'structure_guidance': 'C2_DISABLED',
+        },
+        'detector_frozen': True,
+        'rpn_config': {
+            'anchor_sizes': list(rpn_cfg.ANCHOR_SIZES),
+            'anchor_stride': int(rpn_cfg.ANCHOR_STRIDE),
+            'aspect_ratios': list(rpn_cfg.ASPECT_RATIOS),
+            'pre_nms_top_n_test': int(
+                rpn_cfg.PRE_NMS_TOP_N_TEST
+            ),
+            'post_nms_top_n_test': int(
+                rpn_cfg.POST_NMS_TOP_N_TEST
+            ),
+            'nms_threshold': float(rpn_cfg.NMS_THRESH),
+        },
+        'object_protection': 'OFF_NO_GT_READ_BY_STRESS',
+        'source_adaptive': 'OFF',
+        'condition_definitions': [
+            {
+                'name': name, 'operation': operation,
+                'strength': float(strength),
+            }
+            for name, operation, strength in conditions
+        ],
+        'severity_order': severity_order,
+        'condition_metrics': summaries,
+        'clear_consistency_check': clear_check,
+        'top_source_side_selective_stress_candidates': (
+            top_candidates
+        ),
+        'interpretation': (
+            'Source-only diagnostic ranking; no target statistics '
+            'or target-domain selection.'
+        ),
+    }
+
+    os.makedirs(output_dir, exist_ok=True)
+    json_path = os.path.join(
+        output_dir, 'u2_d2_source_stress.json'
+    )
+    text_path = os.path.join(
+        output_dir, 'u2_d2_source_stress.txt'
+    )
+    with open(json_path, 'w') as handle:
+        json.dump(report, handle, indent=2, sort_keys=True)
+
+    lines = [
+        'U2-D2 Source-only Controlled Adverse Stress Diagnostic',
+        'git_sha=%s' % report['git_sha'],
+        'dataset=%s' % dataset.dataset_name,
+        'checkpoint=%s' % report['checkpoint'],
+        'images=%d gt=%d small=%d non_small=%d'
+        % (image_count, total_gt, small_gt, total_gt - small_gt),
+        'input_normalizer=identity ASAN=ABSENT_NOT_LOADED',
+        'AHDR steps=6 res_w=0.6 step6_src=5 ema=0.85',
+        'object_protection=OFF source_adaptive=OFF',
+        'clear_consistency_check=%s'
+        % clear_check['status'],
+        '',
+    ]
+    for group_name in ('small', 'non_small'):
+        lines.append('[%s]' % group_name)
+        lines.append(
+            'Condition RPN300@50 RPN300@75 BestIoU '
+            'Delta50 Delta75 DeltaIoU'
+        )
+        for condition_name, _, _ in conditions:
+            summary = summaries[condition_name]
+            group = summary[group_name]
+            delta = summary['delta_from_clear'][group_name]
+            lines.append(
+                '%s %.6f %.6f %.6f %+.6f %+.6f %+.6f'
+                % (
+                    condition_name,
+                    group['rpn_recall']['300']['iou50'],
+                    group['rpn_recall']['300']['iou75'],
+                    group['best_proposal_iou']['mean'],
+                    delta['rpn300_iou50'],
+                    delta['rpn300_iou75'],
+                    delta['best_iou_mean'],
+                )
+            )
+        lines.append('')
+    lines.append('[selectivity]')
+    lines.append(
+        'Condition SmallDrop50 NonSmallDrop50 SelectiveDrop50 '
+        'SmallDrop75 NonSmallDrop75 SelectiveDrop75'
+    )
+    for condition_name, _, _ in conditions:
+        if condition_name == 'CLEAR':
+            continue
+        values = summaries[condition_name]['selectivity']
+        lines.append(
+            '%s %.6f %.6f %.6f %.6f %.6f %.6f'
+            % (
+                condition_name,
+                values['small_drop50'],
+                values['non_small_drop50'],
+                values['selective_drop50'],
+                values['small_drop75'],
+                values['non_small_drop75'],
+                values['selective_drop75'],
+            )
+        )
+    lines.extend([
+        '',
+        '[severity_order]',
+        json.dumps(severity_order, sort_keys=True),
+        '',
+        '[Top source-side selective stress candidates]',
+    ])
+    if top_candidates:
+        for item in top_candidates:
+            lines.append(
+                '%s %.6f'
+                % (
+                    item['condition'],
+                    item['selective_drop50'],
+                )
+            )
+    else:
+        lines.append(
+            'UNAVAILABLE: CLEAR consistency check failed'
+        )
+    with open(text_path, 'w') as handle:
+        handle.write('\n'.join(lines) + '\n')
+    print('[U2-D2] JSON=%s' % json_path)
+    print('[U2-D2] TXT=%s' % text_path)
+    return report
 
 
 def run_u2_d1_source_representation_diagnostic(
