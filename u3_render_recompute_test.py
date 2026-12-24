@@ -4,7 +4,7 @@ import copy
 
 import torch
 
-from train_u3_a0_detection_finetune import render_recompute
+from train_u3_a0_detection_finetune import configure_numeric_backend, render_recompute
 
 
 INACTIVE_AHDR_MODULES = ('input_branch', 'scale_interact')
@@ -80,21 +80,9 @@ def compare(name, ref, actual, failures, gradient=False, exact=False):
 
 
 def backend_report(strict):
-    controls = ((getattr(torch.backends.cuda, 'matmul', None), 'allow_tf32',
-                 False, 'cuda.matmul.allow_tf32'),
-                (torch.backends.cudnn, 'allow_tf32', False, 'cudnn.allow_tf32'),
-                (torch.backends.cudnn, 'benchmark', False, 'cudnn.benchmark'),
-                (torch.backends.cudnn, 'deterministic', True, 'cudnn.deterministic'))
-    print('PyTorch', torch.__version__, 'CUDA', torch.version.cuda,
-          'cuDNN', torch.backends.cudnn.version(), 'strict_fp32', strict)
-    for backend, key, desired, label in controls:
-        if backend is None or not hasattr(backend, key):
-            print(label, 'unsupported')
-            continue
-        before = getattr(backend, key)
-        if strict:
-            setattr(backend, key, desired)
-        print(label, 'before', before, 'effective', getattr(backend, key))
+    before = configure_numeric_backend(torch, False)
+    effective = configure_numeric_backend(torch, strict)
+    print('backend before', before, 'effective', effective)
     for index in range(min(3, torch.cuda.device_count())):
         print('cuda:{}'.format(index), torch.cuda.get_device_name(index))
 
