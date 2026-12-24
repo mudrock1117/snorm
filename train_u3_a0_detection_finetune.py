@@ -18,6 +18,7 @@ SETTINGS = {'SNORM_EXPERIMENT': 'ASAN_A0', 'SNORM_INPUT_NORMALIZER': 'identity',
             'SNORM_KERNEL_MODE': 'default'}
 SWITCH = 'SNORM_U3_A0_DETECTION_FINETUNE'
 AUDIT = 'SNORM_U3_A0_GRAD_AUDIT'
+STRICT_FP32 = 'SNORM_U3_A0_STRICT_FP32'
 CHECKPOINT = 'SNORM_U3_A0_RENDER_CHECKPOINT'
 MP = 'SNORM_U3_A0_MODEL_PARALLEL'
 MP_DEVICES = 'SNORM_U3_A0_MP_DEVICES'
@@ -28,6 +29,8 @@ def authorize():
         raise RuntimeError('Enable the dedicated U3-A0 switch explicitly')
     if os.environ.get(AUDIT, '0') not in ('0', '1'):
         raise ValueError('Invalid G0 switch')
+    if os.environ.get(STRICT_FP32, '0') not in ('0', '1'):
+        raise ValueError('SNORM_U3_A0_STRICT_FP32 must be 0 or 1')
     if os.environ.get(CHECKPOINT, '0') not in ('0', '1'):
         raise ValueError('Invalid render checkpoint switch')
     if os.environ.get(MP, '0') not in ('0', '1'):
@@ -38,13 +41,43 @@ def authorize():
         raise RuntimeError('U3-A0 requires one process')
     for key, value in os.environ.items():
         if (key.startswith(('SNORM_', '_SNORM_')) and key not in SETTINGS
-                and key not in (SWITCH, AUDIT, MP, MP_DEVICES, CHECKPOINT) and value not in ('', '0')):
+                and key not in (SWITCH, AUDIT, MP, MP_DEVICES, CHECKPOINT, STRICT_FP32) and value not in ('', '0')):
             raise RuntimeError('Conflicting environment variable: ' + key)
     for key, value in SETTINGS.items():
         if os.environ.get(key, value) != value:
             raise RuntimeError('U3-A0 requires {}={}'.format(key, value))
         os.environ[key] = value
     os.environ['_SNORM_INPUT_NORMALIZER_IDENTITY_ALLOWED'] = '1'
+
+
+def configure_numeric_backend(torch, strict):
+    controls = (
+        (getattr(torch.backends.cuda, 'matmul', None), 'allow_tf32',
+         False, 'cuda.matmul.allow_tf32'),
+        (torch.backends.cudnn, 'allow_tf32', False, 'cudnn.allow_tf32'),
+        (torch.backends.cudnn, 'benchmark', False, 'cudnn.benchmark'),
+        (torch.backends.cudnn, 'deterministic', True, 'cudnn.deterministic'),
+    )
+    if strict:
+        missing = [label for obj, key, _, label in controls
+                   if obj is None or not hasattr(obj, key)]
+        if missing:
+            raise RuntimeError('Strict FP32 backend controls unsupported: ' + ', '.join(missing))
+        for obj, key, desired, label in controls:
+            try:
+                setattr(obj, key, desired)
+            except (AttributeError, RuntimeError, TypeError, ValueError) as exc:
+                raise RuntimeError('Cannot set Strict FP32 control ' + label) from exc
+
+    protocol = dict(strict_fp32=strict, pytorch=str(torch.__version__),
+                    cuda=torch.version.cuda, cudnn=torch.backends.cudnn.version())
+    for obj, key, desired, label in controls:
+        actual = getattr(obj, key, None)
+        if strict and actual is not desired:
+            raise RuntimeError('Strict FP32 readback failed for {}: {}'
+                               .format(label, actual))
+        protocol[label] = actual
+    return protocol
 
 
 def sha_file(path):
@@ -259,6 +292,8 @@ def main():
 
     import numpy as np
     import torch
+
+    protocol = configure_numeric_backend(torch, os.environ.get(STRICT_FP32) == '1')
     from torch.utils.data import DataLoader
     from detection.config import cfg
     from detection.data.build import DATASETS, build_data_loaders
@@ -391,9 +426,11 @@ def main():
                       git_sha=subprocess.check_output(
                           ['git', 'rev-parse', 'HEAD']).decode('ascii').strip(),
                       seed=0, global_batch_size=1, lr=1e-6, max_steps=200,
-                      warmup_steps=20, source=SOURCE)
+                      warmup_steps=20, source=SOURCE, numeric_backend=protocol,
+                      render_checkpoint=checkpoint_render,
+                      gpu_devices=[dict(index=index, model=torch.cuda.get_device_name(index))
+                                   for index in (mp_devices if pipeline else [0])])
     if pipeline:
-        provenance['render_checkpoint'] = checkpoint_render
         provenance['attention_window_chunk'] = 0
         provenance['model_parallel'] = dict(devices=mp_devices,
                                             steps=[[1, 2], [3, 4], [5, 6]],
@@ -432,8 +469,22 @@ def main():
             return model(images, metas, targets, moe_mode=7)[0]
         if not pipeline:
             return formal()
+        if single_device:
+            if torch.is_grad_enabled():
+                raise RuntimeError('Single-device parity requires no_grad')
+            norm = teacher.proj_norm
+            if '_legacy_render_tensor' in norm.__dict__:
+                raise RuntimeError('Single-device parity requires the original SNorm renderer call')
+            # Install the last-device eval replica as the registered renderer
+            # for this reference call only. SNorm dispatches its original method.
+            replicas = torch.nn.parallel.replicate(renderer, mp_devices, detach=True)
+            norm.render_net = replicas[-1]
+            try:
+                return formal()
+            finally:
+                norm.render_net = renderer
         try:
-            return pipeline.forward(formal, single_device=single_device)
+            return pipeline.forward(formal)
         finally:
             pipeline.clear()
 
