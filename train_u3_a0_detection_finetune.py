@@ -18,6 +18,8 @@ SETTINGS = {'SNORM_EXPERIMENT': 'ASAN_A0', 'SNORM_INPUT_NORMALIZER': 'identity',
             'SNORM_KERNEL_MODE': 'default'}
 SWITCH = 'SNORM_U3_A0_DETECTION_FINETUNE'
 AUDIT = 'SNORM_U3_A0_GRAD_AUDIT'
+MP = 'SNORM_U3_A0_MODEL_PARALLEL'
+MP_DEVICES = 'SNORM_U3_A0_MP_DEVICES'
 
 
 def authorize():
@@ -25,13 +27,15 @@ def authorize():
         raise RuntimeError('Enable the dedicated U3-A0 switch explicitly')
     if os.environ.get(AUDIT, '0') not in ('0', '1'):
         raise ValueError('Invalid G0 switch')
+    if os.environ.get(MP, '0') not in ('0', '1'):
+        raise ValueError('Invalid model parallel switch')
     if any(int(os.environ.get(k, default)) != expected
            for k, default, expected in (('WORLD_SIZE', '1', 1),
                                          ('RANK', '0', 0), ('LOCAL_RANK', '0', 0))):
         raise RuntimeError('U3-A0 requires one process')
     for key, value in os.environ.items():
         if (key.startswith(('SNORM_', '_SNORM_')) and key not in SETTINGS
-                and key not in (SWITCH, AUDIT) and value not in ('', '0')):
+                and key not in (SWITCH, AUDIT, MP, MP_DEVICES) and value not in ('', '0')):
             raise RuntimeError('Conflicting environment variable: ' + key)
     for key, value in SETTINGS.items():
         if os.environ.get(key, value) != value:
@@ -137,6 +141,52 @@ def checksum(module, exclude=''):
     return digest.hexdigest()
 
 
+class RenderPipeline(object):
+    """Distribute only render calls. SNorm owns candidates and all blends."""
+
+    def __init__(self, torch, norm, devices):
+        self.torch = torch
+        self.norm = norm
+        self.renderer = norm.render_net
+        self.devices = devices
+        self.last_steps = []
+        self.replicas = []
+
+    def forward(self, callback, single_device=False):
+        indices = self.devices
+        replicas = self.torch.nn.parallel.replicate(
+            self.renderer, indices, detach=not self.torch.is_grad_enabled())
+        outputs = []
+
+        def render_step(x0, x1, x2):
+            step = len(outputs)
+            if step >= 6 or x2 is None:
+                raise RuntimeError('Unexpected formal AHDR renderer call')
+            stage = len(indices) - 1 if single_device else step // 2
+            device = self.torch.device('cuda', indices[stage])
+            output = replicas[stage](x0.to(device), x1.to(device), x2.to(device))
+            outputs.append(output)
+            return output.to(x1.device)
+
+        if '_legacy_render_tensor' in self.norm.__dict__:
+            raise RuntimeError('Existing renderer override')
+        self.norm._legacy_render_tensor = render_step
+        try:
+            result = callback()
+        finally:
+            del self.norm._legacy_render_tensor
+        if len(outputs) != 6:
+            raise RuntimeError('Formal path did not execute six renders')
+        if not single_device:
+            self.last_steps = outputs
+            self.replicas = replicas
+        return result
+
+    def clear(self):
+        self.last_steps = []
+        self.replicas = []
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--config-file', required=True)
@@ -234,8 +284,22 @@ def main():
     del checkpoint, incoming, teacher_state
     initial_hash = checksum(teacher)
     frozen_hash = checksum(teacher, 'proj_norm.render_net.')
-    device = torch.device('cuda:0')
+    mp_enabled = os.environ.get(MP) == '1'
+    mp_devices = []
+    if mp_enabled:
+        mp_devices = [int(item) for item in os.environ.get(
+            MP_DEVICES, '0,1,2').split(',')]
+        if (len(set(mp_devices)) != 3 or len(mp_devices) != 3
+                or min(mp_devices) < 0 or max(mp_devices) >= torch.cuda.device_count()):
+            raise RuntimeError('Model parallelism requires three distinct visible CUDA devices')
+    device = torch.device('cuda', mp_devices[-1] if mp_enabled else 0)
+    torch.cuda.set_device(device)
     model.to(device)
+    pipeline = None
+    if mp_enabled:
+        renderer.to(torch.device('cuda', mp_devices[0]))
+        pipeline = RenderPipeline(torch, teacher.proj_norm, mp_devices)
+        print('[U3-A0 MP] render stages', mp_devices, 'detector', device)
     for parameter in model.parameters():
         parameter.requires_grad_(False)
     for name, parameter in renderer.named_parameters():
@@ -250,6 +314,12 @@ def main():
                           ['git', 'rev-parse', 'HEAD']).decode('ascii').strip(),
                       seed=0, global_batch_size=1, lr=1e-6, max_steps=200,
                       warmup_steps=20, source=SOURCE)
+    if pipeline:
+        provenance['model_parallel'] = dict(devices=mp_devices,
+                                            steps=[[1, 2], [3, 4], [5, 6]],
+                                            detector_device=mp_devices[-1],
+                                            implementation='differentiable_replicate',
+                                            visible_devices=os.environ.get('CUDA_VISIBLE_DEVICES'))
     print('[U3-A0]', json.dumps(provenance, sort_keys=True))
 
     def assert_frozen():
@@ -272,8 +342,20 @@ def main():
         return images.to(device), metas, [target.to(device) for target in targets]
 
     def render(images, targets):
-        return teacher.dist_prog(teacher.prev_norm(images), targets,
-                                 stride=8, moe_mode=7)[0]
+        def formal():
+            return teacher.dist_prog(teacher.prev_norm(images), targets,
+                                     stride=8, moe_mode=7)[0]
+        return pipeline.forward(formal) if pipeline else formal()
+
+    def predict(images, metas, targets, single_device=False):
+        def formal():
+            return model(images, metas, targets, moe_mode=7)[0]
+        if not pipeline:
+            return formal()
+        try:
+            return pipeline.forward(formal, single_device=single_device)
+        finally:
+            pipeline.clear()
 
     def losses(images, metas, targets):
         p6 = render(images, targets)
@@ -299,7 +381,7 @@ def main():
         with torch.no_grad():
             for image_id, batch in zip(split['holdout_ids'], batches(split['holdout_ids'])):
                 images, metas, targets = unpack(batch, image_id)
-                pred = model(images, metas, targets, moe_mode=7)[0]
+                pred = predict(images, metas, targets)
                 boxes.append(pred['boxes'].cpu().numpy() / metas[0]['scale_factor'])
                 labels.append(pred['labels'].cpu().numpy())
                 scores.append(pred['scores'].cpu().numpy())
@@ -341,23 +423,19 @@ def main():
         seen = set()
         for image_id, batch in zip(order, batches(order)):
             images, metas, targets = unpack(batch, image_id)
-            hook = renderer.register_forward_hook(
-                lambda module, inputs, output: step_outputs.append(output))
-            try:
+            if pipeline:
                 p6, terms = losses(images, metas, targets)
-            finally:
-                hook.remove()
-            captured = []
-            hook = teacher.proj_norm.register_forward_hook(
-                lambda module, inputs, output: captured.append(output[0]))
-            try:
-                with torch.no_grad():
-                    model(images, metas, targets, moe_mode=7)
-            finally:
-                hook.remove()
-            if (len(captured) != 1 or not torch.equal(captured[0], p6.detach())
-                    or len(step_outputs) != 6 or renderer.training):
-                raise RuntimeError('G0 formal rendering parity failed')
+                step_outputs = pipeline.last_steps
+                expected = [index for index in mp_devices for _ in range(2)]
+                if [output.device.index for output in step_outputs] != expected:
+                    raise RuntimeError('Unexpected CUDA placement in render stages')
+            else:
+                hook = renderer.register_forward_hook(
+                    lambda module, inputs, output: step_outputs.append(output))
+                try:
+                    p6, terms = losses(images, metas, targets)
+                finally:
+                    hook.remove()
             stats = {}
             for key, term in terms.items():
                 grad, = torch.autograd.grad(term, p6, retain_graph=True, allow_unused=True)
@@ -368,14 +446,76 @@ def main():
                 if norm > 0:
                     seen.add(key)
             total = sum(terms.values())
-            grads = torch.autograd.grad(total, tuple(step_outputs) + tuple(parameters),
-                                        allow_unused=True)
-            if any(value is None for value in grads[:6]):
+            replica_params = []
+            if pipeline:
+                for replica in pipeline.replicas:
+                    local = []
+                    for name, parameter in renderer.named_parameters():
+                        if parameter.requires_grad:
+                            value = replica
+                            for part in name.split('.'):
+                                value = getattr(value, part)
+                            if value is parameter or not value.requires_grad:
+                                raise RuntimeError('Renderer replica disconnected from master')
+                            local.append(value)
+                    replica_params.extend(local)
+            grads = torch.autograd.grad(
+                total, tuple(step_outputs) + tuple(parameters) + tuple(replica_params),
+                allow_unused=True)
+            if pipeline:
+                width = len(parameters)
+                master_grads = grads[6:6 + width]
+                local_grads = grads[6 + width:]
+                for index, master in enumerate(master_grads):
+                    contributions = [local_grads[stage * width + index]
+                                     for stage in range(3)]
+                    if master is None:
+                        if any(value is not None for value in contributions):
+                            raise RuntimeError('Missing master renderer gradient')
+                        continue
+                    if any(value is None for value in contributions):
+                        raise RuntimeError('Missing renderer gradient on a stage')
+                    combined = sum(value.to(master.device) for value in contributions)
+                    if not torch.allclose(master, combined, rtol=1e-5, atol=1e-7):
+                        raise RuntimeError('Renderer gradient reduction mismatch')
+                print('[G0 MP] stage gradient norms',
+                      [grad_norm(local_grads[i * width:(i + 1) * width])
+                       for i in range(3)])
+                pipeline.clear()
+            if len(step_outputs) != 6 or any(value is None for value in grads[:6]):
                 raise RuntimeError('Disconnected AHDR render step')
             step_norms = [grad_norm([value]) for value in grads[:6]]
-            norm = grad_norm(grads[6:])
+            norm = grad_norm(grads[6:6 + len(parameters)])
+            expected_p6 = p6.detach()
+            del grads, total, terms, p6
+            step_outputs[:] = []
+            captured = []
+            hook = teacher.proj_norm.register_forward_hook(
+                lambda module, inputs, output: captured.append(output[0]))
+            try:
+                with torch.no_grad():
+                    predict(images, metas, targets, single_device=True)
+            finally:
+                hook.remove()
+            if len(captured) != 1 or renderer.training:
+                raise RuntimeError('G0 did not capture formal eval rendering')
+            exact = torch.equal(captured[0], expected_p6)
+            error = (captured[0] - expected_p6).abs()
+            print('[G0 parity] exact', exact, 'max_abs', float(error.max().item()),
+                  'mean_abs', float(error.mean().item()))
+            if not exact and not (pipeline and torch.allclose(
+                    captured[0], expected_p6, atol=1e-5, rtol=1e-5)):
+                raise RuntimeError('G0 formal rendering parity failed')
+            if pipeline:
+                for index in mp_devices:
+                    allocated = torch.cuda.max_memory_allocated(index)
+                    reserved = getattr(torch.cuda, 'max_memory_reserved', None)
+                    if reserved is None:
+                        reserved = torch.cuda.max_memory_cached
+                    print('[G0 MP] cuda:{} peak allocated={} reserved={}'.format(
+                        index, allocated, reserved(index)))
             print('[G0]', image_id, stats, 'step_grad_norms', step_norms,
-                  'AHDR_grad_norm', norm, 'P6_exact_equal', True)
+                  'AHDR_grad_norm', norm, 'P6_exact_equal', exact)
             step_outputs[:] = []
             if seen == set(KEYS) and norm > 0 and min(step_norms) > 0:
                 assert_frozen()
@@ -405,7 +545,8 @@ def main():
                      optimizer=optimizer.state_dict(), scheduler=scheduler.state_dict(),
                      step=step, best=best, provenance=provenance,
                      rng=(random.getstate(), np.random.get_state(),
-                          torch.get_rng_state(), torch.cuda.get_rng_state()))
+                          torch.get_rng_state(), (torch.cuda.get_rng_state_all() if pipeline
+                                                  else torch.cuda.get_rng_state())))
         atomic(os.path.join(OUTPUT, name), lambda temp: torch.save(state, temp))
 
     if args.resume:
@@ -421,7 +562,10 @@ def main():
         random.setstate(py_rng)
         np.random.set_state(np_rng)
         torch.set_rng_state(cpu_rng)
-        torch.cuda.set_rng_state(cuda_rng)
+        if pipeline:
+            torch.cuda.set_rng_state_all(cuda_rng)
+        else:
+            torch.cuda.set_rng_state(cuda_rng)
         del state
     else:
         if os.path.exists(latest) or os.path.exists(os.path.join(OUTPUT, 'a0_initial.pth')):
@@ -446,6 +590,8 @@ def main():
         _, terms = losses(images, metas, targets)
         total = sum(terms.values())
         total.backward()
+        if pipeline:
+            pipeline.clear()
         norm = grad_norm([parameter.grad for parameter in parameters])
         if norm <= 0:
             raise RuntimeError('No AHDR gradient')
