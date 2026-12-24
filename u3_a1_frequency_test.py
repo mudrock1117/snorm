@@ -28,6 +28,41 @@ def same(left, right, name):
     require(torch.allclose(left, right, atol=1e-6, rtol=1e-5), name)
 
 
+def test_acceptance():
+    from diagnose_u3_a1_frequency import gate_gradients, gradient_summary, spatial_status
+
+    x = torch.ones(1, 1, 2, 2, requires_grad=True)
+    unused = torch.ones_like(x, requires_grad=True)
+    regions = Regions([], (2, 2), (2, 2))
+    rows = []
+    for factor in (0., 1., 1e-10):
+        grad, = gate_gradients((x * factor).sum(), x, (), (), False)
+        steps = dict((str(i), dict(spatial=regions.stats(grad[0, 0])))
+                     for i in range(1, 7))
+        result = spatial_status(steps)
+        require(result['connected'] and result['status'] == (
+            'connected_zero' if factor == 0 else 'connected_nonzero'),
+            'Incorrect connected gradient status')
+        rows.append(dict(metrics=dict((name, result) for name in a0.KEYS + ('total',))))
+    for count in (1, 8):
+        report = gradient_summary(rows[:1] * count)
+        require(all(item['zero_images'] == count and item['nonzero_images'] == 0
+                    and item['gradient_rms']['mean'] == 0.0 for item in report.values()),
+                'Connected zeros must be accepted')
+    require(gradient_summary(rows)['total']['nonzero_images'] == 2, 'Lost tiny gradient')
+    for term, leaf, reason in ((x.sum(), unused, 'not have been used'),
+                               ((x * float('nan')).sum(), x, 'Non-finite'),
+                               ((x * float('inf')).sum(), x, 'Non-finite')):
+        try:
+            gate_gradients(term, leaf, (), (), False)
+        except RuntimeError as error:
+            require(reason in str(error) or (leaf is unused and 'used in the graph' in str(error)),
+                    'Unexpected failure: ' + str(error))
+        else:
+            raise AssertionError('Invalid gradient accepted')
+    print('Gradient acceptance PASS')
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--cuda', action='store_true')
@@ -35,6 +70,8 @@ def main():
     if args.cuda:
         a0.configure_numeric_backend(torch, True)
         require(torch.cuda.device_count() == 3, 'Three GPUs required')
+    if not args.cuda:
+        test_acceptance()
     torch.manual_seed(0)
     torch.set_num_threads(1)
     device = torch.device('cuda:0' if args.cuda else 'cpu')
