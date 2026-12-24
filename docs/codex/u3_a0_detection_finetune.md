@@ -68,3 +68,16 @@ The switch defaults to off. The custom autograd boundary saves the three inputs 
 The Step2 OOM occurs before detector work, as another LocalWindowAttention QKV allocation overlaps saved Step1 activations. A padded level H×W with window side w, width C and FP32 uses approximately 12·Hp·Wp·C bytes for QKV and 4·Hp·Wp·w² bytes per logits or probability matrix at batch one. Levels are approximately (H,W,64,w=8), (H/2,W/2,128,w=4) and (H/4,W/4,256,w=2). Both image inputs run attention. Softmax and the output projection add further temporaries. Checkpointing removes long-lived renderer interiors, not the instantaneous single-render peak. Per-step RGB outputs and replica tensor references remain necessary for recurrence and G0 audits. SNorm candidates and final feature dict remain on the third GPU. Historical A3/CDFKD/D1 recomputation helpers are not activated. Window chunking and detector recomputation are deferred pending measured peaks.
 
 Run the CPU helper with `python -m u3_render_recompute_test`. The server-only CUDA test compares real small AHDR renders with and without recomputation, and verifies three-device gradients. G0/G1 report allocated, reserved and peak memory by stage. Checkpoints keep the existing one-teacher layout. Inference can load that teacher state into the original U1 identity model with no model-parallel switches.
+
+## Cross-device numerical diagnosis
+
+```bash
+CUDA_VISIBLE_DEVICES=1,2,3 python -u -m u3_render_recompute_test --cuda
+CUDA_VISIBLE_DEVICES=1,2,3 python -u -m u3_render_recompute_test --cuda --strict-fp32
+```
+
+Cases A/B run on one GPU without/with recomputation. Cases C/D use the same two-step-per-GPU split without/with recomputation. A–B and C–D isolate recomputation within each placement. A–C measures the device split without recomputation; A–D measures both. All use the same initial weights, input, six blends and scalar loss. Replica parameters and buffers are compared exactly. Raw and blended outputs are checked per step, with first unequal and first out-of-tolerance locations reported separately. Independent output and gradient comparisons continue after numerical failures, and any required failure produces exit 1.
+
+Default mode reports backend settings without changing them. Strict mode disables supported TF32 controls and cuDNN benchmarking, and enables cuDNN deterministic algorithm selection where supported. Improvement implicates the combined backend settings; isolating TF32 from algorithm selection requires changing one control at a time. Neither mode changes the training entrypoint or inference settings. If A–C and A–D show similar drift while C–D passes, investigate cross-device arithmetic and recurrent propagation before changing training tolerances.
+
+The decoder's final PReLU participates in forward, while the eval output clamp can suppress gradients. Its slope receives a contribution only on negative preactivations. A zero gradient in this sample can reflect activation support or clipping and does not establish that the parameter is unused. CrossAttentionFusion weights remain active; small gradients alone do not establish cancellation or disconnection. The test reports zero and None separately, retains gradient connectivity checks, and uses atol=1e-6 and rtol=1e-5.
