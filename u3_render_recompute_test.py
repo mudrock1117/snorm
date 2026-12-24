@@ -4,7 +4,7 @@ import copy
 
 import torch
 
-from train_u3_a0_detection_finetune import configure_numeric_backend, render_recompute
+from train_u3_a0_detection_finetune import configure_numeric_backend, render_recompute, renderer_rebuild
 
 
 INACTIVE_AHDR_MODULES = ('input_branch', 'scale_interact')
@@ -33,13 +33,32 @@ def gradient_status(gradient):
         'zero' if not bool(gradient.ne(0).any().item()) else 'connected', norm)
 
 
+class ToyAttention(torch.nn.Module):
+    def __init__(self):
+        super(ToyAttention, self).__init__()
+        self.qkv = torch.nn.Linear(3, 9, bias=False)
+        self.proj = torch.nn.Linear(3, 3)
+
+    def forward(self, x):
+        # Each row is one independent four-token window.
+        windows = x.permute(0, 2, 3, 1).reshape(-1, 4, 3)
+        q, k, v = self.qkv(windows).chunk(3, dim=-1)
+        weights = ((q @ k.transpose(-2, -1)) / (3 ** 0.5)).softmax(dim=-1)
+        return self.proj(weights @ v).reshape(
+            x.size(0), x.size(2), x.size(3), 3).permute(0, 3, 1, 2)
+
+
 class Toy(torch.nn.Module):
     def __init__(self):
         super(Toy, self).__init__()
-        self.linear = torch.nn.Conv2d(3, 3, 1)
+        self.encoder = torch.nn.Conv2d(3, 3, 1)
+        self.local_attn = torch.nn.ModuleList([ToyAttention()])
+        self.cross_attn = torch.nn.ModuleList([torch.nn.Conv2d(3, 3, 1)])
+        self.decoder = torch.nn.Conv2d(3, 3, 1)
 
     def forward(self, x, y, z):
-        return (self.linear(x) + y + z).sigmoid()
+        value = self.local_attn[0](self.encoder(x + y))
+        return self.decoder(self.cross_attn[0](value) + z).sigmoid()
 
 
 ATOL = 1e-6
@@ -117,7 +136,7 @@ def main():
           'excluded modules', INACTIVE_AHDR_MODULES if args.cuda else ())
     source = torch.rand(1, 3, 32, 32, device=device)
 
-    def run(label, checkpoint, distributed):
+    def run(label, checkpoint, distributed, inner=False, backward=False):
         module = copy.deepcopy(model)
         named = [(name, parameter) for name, parameter in module.named_parameters()
                  if parameter.requires_grad]
@@ -152,18 +171,36 @@ def main():
             replica = replicas[stage]
             target = torch.device('cuda', stage) if distributed else device
             inputs = (fixed.to(target), current.to(target), fixed.to(target))
-            out = (render_recompute(torch, replica, inputs, local_params[stage],
-                                    lambda _: None)
-                   if checkpoint else replica(*inputs))
+            if checkpoint:
+                out = render_recompute(torch, replica, inputs, local_params[stage],
+                                       lambda _: None, checkpoint_attention=inner)
+            elif inner:
+                with renderer_rebuild(torch, replica, True, lambda _: None, label):
+                    out = replica(*inputs)
+            else:
+                out = replica(*inputs)
             current = out.to(device) * 0.6 + base * 0.4
             steps.append((str(out.device), out.detach().cpu(),
                           current.detach().cpu()))
             print(label, 'step', step + 1, 'renderer device', out.device,
                   'blend device', current.device)
         audit_params = sum(local_params, ()) if distributed else ()
-        grads = torch.autograd.grad(current.pow(2).mean(),
-                                    (base,) + params + audit_params,
-                                    allow_unused=True)
+        objective = current.pow(2).mean()
+        if backward:
+            captured = {}
+            handles = [value.register_hook(
+                lambda grad, index=index: captured.__setitem__(index, grad))
+                for index, value in enumerate(audit_params)]
+            try:
+                objective.backward()
+            finally:
+                for handle in handles:
+                    handle.remove()
+            grads = ((base.grad,) + tuple(value.grad for value in params)
+                     + tuple(captured.get(index) for index in range(len(audit_params))))
+        else:
+            grads = torch.autograd.grad(objective, (base,) + params + audit_params,
+                                        allow_unused=True)
         if distributed:
             width = len(params)
             for i, (name, _) in enumerate(named):
@@ -185,15 +222,20 @@ def main():
                 tuple(value.detach().cpu() if value is not None else None
                       for value in grads[:1 + len(params)]))
 
-    cases = [('A', False, False), ('B', True, False)]
-    pairs = [('A', 'B')]
+    cases = [('A', False, False), ('B', True, False),
+             ('E', False, False, True), ('F', True, False, True),
+             ('G', True, False, True, True)]
+    pairs = [('A', 'B'), ('A', 'E'), ('A', 'F'), ('B', 'F'), ('F', 'G')]
     if args.cuda:
         cases.extend([('C', False, True), ('D', True, True)])
-        pairs.extend([('A', 'C'), ('C', 'D'), ('A', 'D')])
+        cases.extend([('H', True, True, True), ('I', True, True, True, True)])
+        pairs.extend([('A', 'C'), ('C', 'D'), ('A', 'D'),
+                      ('D', 'H'), ('A', 'H'), ('H', 'I')])
     results = {}
-    for label, checkpoint, distributed in cases:
+    for case in cases:
+        label = case[0]
         try:
-            results[label] = run(label, checkpoint, distributed)
+            results[label] = run(*case)
         except RuntimeError as exc:
             failures.append('{} execution: {}'.format(label, exc))
             print('FAIL', failures[-1], flush=True)
