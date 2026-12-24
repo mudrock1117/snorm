@@ -1,5 +1,6 @@
 """Single-process U3-A0 source-only detection finetuning."""
 import argparse
+from contextlib import contextmanager
 import hashlib
 import json
 import math
@@ -18,6 +19,7 @@ SETTINGS = {'SNORM_EXPERIMENT': 'ASAN_A0', 'SNORM_INPUT_NORMALIZER': 'identity',
             'SNORM_KERNEL_MODE': 'default'}
 SWITCH = 'SNORM_U3_A0_DETECTION_FINETUNE'
 AUDIT = 'SNORM_U3_A0_GRAD_AUDIT'
+ATTENTION_CHECKPOINT = 'SNORM_U3_A0_ATTENTION_CHECKPOINT'
 STRICT_FP32 = 'SNORM_U3_A0_STRICT_FP32'
 CHECKPOINT = 'SNORM_U3_A0_RENDER_CHECKPOINT'
 MP = 'SNORM_U3_A0_MODEL_PARALLEL'
@@ -29,6 +31,8 @@ def authorize():
         raise RuntimeError('Enable the dedicated U3-A0 switch explicitly')
     if os.environ.get(AUDIT, '0') not in ('0', '1'):
         raise ValueError('Invalid G0 switch')
+    if os.environ.get(ATTENTION_CHECKPOINT, '0') not in ('0', '1'):
+        raise ValueError('Invalid attention checkpoint switch')
     if os.environ.get(STRICT_FP32, '0') not in ('0', '1'):
         raise ValueError('SNORM_U3_A0_STRICT_FP32 must be 0 or 1')
     if os.environ.get(CHECKPOINT, '0') not in ('0', '1'):
@@ -41,7 +45,7 @@ def authorize():
         raise RuntimeError('U3-A0 requires one process')
     for key, value in os.environ.items():
         if (key.startswith(('SNORM_', '_SNORM_')) and key not in SETTINGS
-                and key not in (SWITCH, AUDIT, MP, MP_DEVICES, CHECKPOINT, STRICT_FP32) and value not in ('', '0')):
+                and key not in (SWITCH, AUDIT, MP, MP_DEVICES, CHECKPOINT, STRICT_FP32, ATTENTION_CHECKPOINT) and value not in ('', '0')):
             raise RuntimeError('Conflicting environment variable: ' + key)
     for key, value in SETTINGS.items():
         if os.environ.get(key, value) != value:
@@ -177,46 +181,121 @@ def checksum(module, exclude=''):
     return digest.hexdigest()
 
 
-def render_recompute(torch, renderer, inputs, parameters, report):
-    """Recompute an eval render with explicit differentiable parameter inputs."""
+def recompute_tensor(torch, operation, inputs, parameters, rebuild):
+    count = len(inputs)
+
     class Recompute(torch.autograd.Function):
         @staticmethod
         def forward(ctx, *tensors):
             ctx.save_for_backward(*tensors)
-            return renderer(*tensors[:3])
+            return operation(*tensors[:count])
 
         @staticmethod
         def backward(ctx, output_grad):
             tensors = ctx.saved_tensors
-            # Create new input leaves for the local graph. Returned gradients
-            # reconnect to the original cross-device inputs at this boundary.
-            inputs = tuple(tensor.detach().requires_grad_(needed)
-                           for tensor, needed in zip(tensors[:3], ctx.needs_input_grad[:3]))
-            candidates = inputs + tensors[3:]
+            # Local leaves avoid traversing the outer graph during recomputation.
+            # Returned gradients reconnect to its original inputs and replicas.
+            local = tuple(tensor.detach().requires_grad_(needed)
+                          for tensor, needed in zip(tensors[:count], ctx.needs_input_grad))
+            candidates = local + tensors[count:]
             indices = [i for i, needed in enumerate(ctx.needs_input_grad) if needed]
-            with torch.enable_grad():
-                output = renderer(*inputs)
+            with torch.enable_grad(), rebuild() as phase:
+                output = operation(*local)
+                phase('local autograd.grad begin')
                 grads = torch.autograd.grad(
                     output, tuple(candidates[i] for i in indices),
                     output_grad, allow_unused=True)
+                phase('local autograd.grad complete')
             result = [None] * len(tensors)
             for index, grad in zip(indices, grads):
                 result[index] = grad
-            report('renderer recompute backward')
             return tuple(result)
 
     return Recompute.apply(*(tuple(inputs) + tuple(parameters)))
 
 
+@contextmanager
+def recompute_scope(report, label):
+    stage = ['begin']
+
+    def phase(name):
+        stage[0] = name
+        report(label + ' ' + name)
+
+    phase('begin')
+    try:
+        yield phase
+    except RuntimeError:
+        report(label + ' failed at ' + stage[0])
+        raise
+
+
+def attention_recompute(torch, attention, original, x, report, label):
+    # Replicated modules do not necessarily expose these tensors as Parameters.
+    parameters = (attention.qkv.weight, attention.proj.weight, attention.proj.bias)
+    return recompute_tensor(torch, original, (x,), parameters,
+                            lambda: recompute_scope(report, label))
+
+
+@contextmanager
+def renderer_rebuild(torch, renderer, checkpoint_attention, report, label):
+    with recompute_scope(report, label) as phase:
+        hooks = []
+        patched = []
+
+        def watch(module, name):
+            hooks.append(module.register_forward_pre_hook(
+                lambda _module, _inputs: phase(name + ' begin')))
+            hooks.append(module.register_forward_hook(
+                lambda _module, _inputs, _output: phase(name + ' complete')))
+
+        def wrap(attention, name):
+            original = attention.forward
+
+            def forward(x):
+                return attention_recompute(torch, attention, original, x,
+                                           report, label + ' ' + name + ' backward')
+            return forward
+
+        try:
+            if checkpoint_attention:
+                for index, attention in enumerate(renderer.local_attn):
+                    if 'forward' in attention.__dict__:
+                        raise RuntimeError('Unexpected attention forward override')
+                    name = 'LocalWindowAttention scale {}'.format(index + 1)
+                    watch(attention, name)
+                    attention.forward = wrap(attention, name)
+                    patched.append(attention)
+                watch(renderer.encoder, 'Encoder')
+                for index, fusion in enumerate(renderer.cross_attn):
+                    watch(fusion, 'CrossAttentionFusion scale {}'.format(index + 1))
+                watch(renderer.decoder, 'Decoder')
+            yield phase
+        finally:
+            for attention in patched:
+                del attention.forward
+            for hook in hooks:
+                hook.remove()
+
+
+def render_recompute(torch, renderer, inputs, parameters, report,
+                     checkpoint_attention=False, label='renderer backward'):
+    return recompute_tensor(
+        torch, renderer, inputs, parameters,
+        lambda: renderer_rebuild(torch, renderer, checkpoint_attention, report,
+                                 '{} [{}]'.format(label, inputs[0].device)))
+
+
 class RenderPipeline(object):
     """Distribute only render calls. SNorm owns candidates and all blends."""
 
-    def __init__(self, torch, norm, devices, checkpoint, report):
+    def __init__(self, torch, norm, devices, checkpoint, report, checkpoint_attention=False):
         self.torch = torch
         self.norm = norm
         self.renderer = norm.render_net
         self.devices = devices
         self.checkpoint = checkpoint
+        self.checkpoint_attention = checkpoint_attention
         self.report = report
         self.last_steps = []
         self.replicas = []
@@ -248,7 +327,8 @@ class RenderPipeline(object):
                                 value = getattr(value, part)
                             parameters.append(value)
                     output = render_recompute(
-                        self.torch, replica, inputs, parameters, self.report)
+                        self.torch, replica, inputs, parameters, self.report,
+                        self.checkpoint_attention, label + ' backward recompute')
                 else:
                     output = replica(*inputs)
             except RuntimeError:
@@ -391,6 +471,10 @@ def main():
     if checkpoint_render and not mp_enabled:
         raise RuntimeError('Render checkpointing requires three-GPU model parallelism')
 
+    checkpoint_attention = os.environ.get(ATTENTION_CHECKPOINT) == '1'
+    if checkpoint_attention and not checkpoint_render:
+        raise RuntimeError('Attention checkpointing requires renderer checkpointing')
+
     def memory_report(stage):
         if not checkpoint_render:
             return
@@ -410,7 +494,7 @@ def main():
     if mp_enabled:
         renderer.to(torch.device('cuda', mp_devices[0]))
         pipeline = RenderPipeline(torch, teacher.proj_norm, mp_devices,
-                                  checkpoint_render, memory_report)
+                                  checkpoint_render, memory_report, checkpoint_attention)
         memory_report('model initialization')
         print('[U3-A0 MP] render stages', mp_devices, 'detector', device)
     for parameter in model.parameters():
@@ -428,6 +512,7 @@ def main():
                       seed=0, global_batch_size=1, lr=1e-6, max_steps=200,
                       warmup_steps=20, source=SOURCE, numeric_backend=protocol,
                       render_checkpoint=checkpoint_render,
+                      attention_checkpoint=checkpoint_attention,
                       gpu_devices=[dict(index=index, model=torch.cuda.get_device_name(index))
                                    for index in (mp_devices if pipeline else [0])])
     if pipeline:
@@ -582,6 +667,8 @@ def main():
                 stats[key] = dict(loss=float(term.item()), grad_norm=norm)
                 if norm > 0:
                     seen.add(key)
+                del grad
+            del term
             total = sum(terms.values())
             replica_params = []
             if pipeline:
@@ -620,7 +707,12 @@ def main():
                 print('[G0 MP] stage gradient norms',
                       [grad_norm(local_grads[i * width:(i + 1) * width])
                        for i in range(3)])
+                del master_grads, local_grads, master, contributions
+                if 'combined' in locals():
+                    del combined
+                del local, replica, value
                 pipeline.clear()
+            del replica_params
             if len(step_outputs) != 6 or any(value is None for value in grads[:6]):
                 raise RuntimeError('Disconnected AHDR render step')
             step_norms = [grad_norm([value]) for value in grads[:6]]
