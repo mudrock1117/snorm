@@ -81,3 +81,24 @@ Cases A/B run on one GPU without/with recomputation. Cases C/D use the same two-
 Default mode reports backend settings without changing them. Strict mode disables supported TF32 controls and cuDNN benchmarking, and enables cuDNN deterministic algorithm selection where supported. Improvement implicates the combined backend settings; isolating TF32 from algorithm selection requires changing one control at a time. Neither mode changes the training entrypoint or inference settings. If A–C and A–D show similar drift while C–D passes, investigate cross-device arithmetic and recurrent propagation before changing training tolerances.
 
 The decoder's final PReLU participates in forward, while the eval output clamp can suppress gradients. Its slope receives a contribution only on negative preactivations. A zero gradient in this sample can reflect activation support or clipping and does not establish that the parameter is unused. CrossAttentionFusion weights remain active; small gradients alone do not establish cancellation or disconnection. The test reports zero and None separately, retains gradient connectivity checks, and uses atol=1e-6 and rtol=1e-5.
+
+## Full-size three-GPU G0 with Strict FP32
+
+Server evidence on PyTorch 1.9.1+cu111/cuDNN 8005: the default small CUDA test passed A–B and C–D, but A–C and A–D first exceeded tolerance at Step3 raw output. Strict FP32 passed every pair at the original tolerance, with bitwise-identical raw and blended outputs. The combined settings explain the observed improvement; this comparison does not isolate TF32 from deterministic algorithm selection.
+
+```bash
+export CUDA_VISIBLE_DEVICES=1,2,3
+export SNORM_U3_A0_DETECTION_FINETUNE=1
+export SNORM_U3_A0_MODEL_PARALLEL=1
+export SNORM_U3_A0_MP_DEVICES=0,1,2
+export SNORM_U3_A0_RENDER_CHECKPOINT=1
+export SNORM_U3_A0_STRICT_FP32=1
+CFG=configs/dbias/city_2_foggy/domain_det_s0_moe_bn_color_train800_test800.yaml
+SNORM_U3_A0_GRAD_AUDIT=1 python -u train_u3_a0_detection_finetune.py --config-file "$CFG"
+# Run only after G0 passes.
+SNORM_U3_A0_GRAD_AUDIT=0 python -u train_u3_a0_detection_finetune.py --config-file "$CFG"
+```
+
+Strict FP32 defaults off. The entrypoint and small CUDA test share the same backend helper. Strict mode disables both TF32 controls and cuDNN benchmark, enables cuDNN deterministic, and checks all four values after assignment. Unsupported controls fail the run. G0 and resume compare provenance including the actual backend values, runtime versions, GPU model/device mapping and recomputation flag. The G0 single-device reference dispatches the original SNorm render method with a temporary eval renderer replica co-located with the detector, under the same backend protocol and no_grad. Existing P6 acceptance tolerance is unchanged.
+
+For final mAP evaluation, evaluate untouched A5-0/U1 and the source-selected U3-A0 checkpoint with identical backend flags, data preprocessing, detector, resolution and evaluator. Historical U1 Fog 0.4362 and Night 0.4544 remain reference results with unconfirmed backend flags. Use only the fixed source protocol for checkpoint selection, and run target evaluation after training choices are frozen.
