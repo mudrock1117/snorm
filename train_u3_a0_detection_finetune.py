@@ -18,6 +18,7 @@ SETTINGS = {'SNORM_EXPERIMENT': 'ASAN_A0', 'SNORM_INPUT_NORMALIZER': 'identity',
             'SNORM_KERNEL_MODE': 'default'}
 SWITCH = 'SNORM_U3_A0_DETECTION_FINETUNE'
 AUDIT = 'SNORM_U3_A0_GRAD_AUDIT'
+CHECKPOINT = 'SNORM_U3_A0_RENDER_CHECKPOINT'
 MP = 'SNORM_U3_A0_MODEL_PARALLEL'
 MP_DEVICES = 'SNORM_U3_A0_MP_DEVICES'
 
@@ -27,6 +28,8 @@ def authorize():
         raise RuntimeError('Enable the dedicated U3-A0 switch explicitly')
     if os.environ.get(AUDIT, '0') not in ('0', '1'):
         raise ValueError('Invalid G0 switch')
+    if os.environ.get(CHECKPOINT, '0') not in ('0', '1'):
+        raise ValueError('Invalid render checkpoint switch')
     if os.environ.get(MP, '0') not in ('0', '1'):
         raise ValueError('Invalid model parallel switch')
     if any(int(os.environ.get(k, default)) != expected
@@ -35,7 +38,7 @@ def authorize():
         raise RuntimeError('U3-A0 requires one process')
     for key, value in os.environ.items():
         if (key.startswith(('SNORM_', '_SNORM_')) and key not in SETTINGS
-                and key not in (SWITCH, AUDIT, MP, MP_DEVICES) and value not in ('', '0')):
+                and key not in (SWITCH, AUDIT, MP, MP_DEVICES, CHECKPOINT) and value not in ('', '0')):
             raise RuntimeError('Conflicting environment variable: ' + key)
     for key, value in SETTINGS.items():
         if os.environ.get(key, value) != value:
@@ -141,14 +144,47 @@ def checksum(module, exclude=''):
     return digest.hexdigest()
 
 
+def render_recompute(torch, renderer, inputs, parameters, report):
+    """Recompute an eval render with explicit differentiable parameter inputs."""
+    class Recompute(torch.autograd.Function):
+        @staticmethod
+        def forward(ctx, *tensors):
+            ctx.save_for_backward(*tensors)
+            return renderer(*tensors[:3])
+
+        @staticmethod
+        def backward(ctx, output_grad):
+            tensors = ctx.saved_tensors
+            # Create new input leaves for the local graph. Returned gradients
+            # reconnect to the original cross-device inputs at this boundary.
+            inputs = tuple(tensor.detach().requires_grad_(needed)
+                           for tensor, needed in zip(tensors[:3], ctx.needs_input_grad[:3]))
+            candidates = inputs + tensors[3:]
+            indices = [i for i, needed in enumerate(ctx.needs_input_grad) if needed]
+            with torch.enable_grad():
+                output = renderer(*inputs)
+                grads = torch.autograd.grad(
+                    output, tuple(candidates[i] for i in indices),
+                    output_grad, allow_unused=True)
+            result = [None] * len(tensors)
+            for index, grad in zip(indices, grads):
+                result[index] = grad
+            report('renderer recompute backward')
+            return tuple(result)
+
+    return Recompute.apply(*(tuple(inputs) + tuple(parameters)))
+
+
 class RenderPipeline(object):
     """Distribute only render calls. SNorm owns candidates and all blends."""
 
-    def __init__(self, torch, norm, devices):
+    def __init__(self, torch, norm, devices, checkpoint, report):
         self.torch = torch
         self.norm = norm
         self.renderer = norm.render_net
         self.devices = devices
+        self.checkpoint = checkpoint
+        self.report = report
         self.last_steps = []
         self.replicas = []
 
@@ -156,6 +192,7 @@ class RenderPipeline(object):
         indices = self.devices
         replicas = self.torch.nn.parallel.replicate(
             self.renderer, indices, detach=not self.torch.is_grad_enabled())
+        self.report('renderer replication')
         outputs = []
 
         def render_step(x0, x1, x2):
@@ -164,7 +201,27 @@ class RenderPipeline(object):
                 raise RuntimeError('Unexpected formal AHDR renderer call')
             stage = len(indices) - 1 if single_device else step // 2
             device = self.torch.device('cuda', indices[stage])
-            output = replicas[stage](x0.to(device), x1.to(device), x2.to(device))
+            replica = replicas[stage]
+            inputs = (x0.to(device), x1.to(device), x2.to(device))
+            label = 'AHDR Step {}'.format(step + 1)
+            self.report(label + ' begin')
+            try:
+                if self.checkpoint and self.torch.is_grad_enabled():
+                    parameters = []
+                    for name, parameter in self.renderer.named_parameters():
+                        if parameter.requires_grad:
+                            value = replica
+                            for part in name.split('.'):
+                                value = getattr(value, part)
+                            parameters.append(value)
+                    output = render_recompute(
+                        self.torch, replica, inputs, parameters, self.report)
+                else:
+                    output = replica(*inputs)
+            except RuntimeError:
+                self.report(label + ' failed')
+                raise
+            self.report(label + ' complete')
             outputs.append(output)
             return output.to(x1.device)
 
@@ -295,10 +352,31 @@ def main():
     device = torch.device('cuda', mp_devices[-1] if mp_enabled else 0)
     torch.cuda.set_device(device)
     model.to(device)
+    checkpoint_render = os.environ.get(CHECKPOINT) == '1'
+    if checkpoint_render and not mp_enabled:
+        raise RuntimeError('Render checkpointing requires three-GPU model parallelism')
+
+    def memory_report(stage):
+        if not checkpoint_render:
+            return
+        reserved = getattr(torch.cuda, 'memory_reserved', None)
+        peak_reserved = getattr(torch.cuda, 'max_memory_reserved', None)
+        if reserved is None:
+            reserved = torch.cuda.memory_cached
+            peak_reserved = torch.cuda.max_memory_cached
+        for index in mp_devices:
+            print('[U3-A0 memory]', stage, 'cuda:{}'.format(index),
+                  'allocated', torch.cuda.memory_allocated(index),
+                  'reserved', reserved(index),
+                  'peak_allocated', torch.cuda.max_memory_allocated(index),
+                  'peak_reserved', peak_reserved(index), flush=True)
+
     pipeline = None
     if mp_enabled:
         renderer.to(torch.device('cuda', mp_devices[0]))
-        pipeline = RenderPipeline(torch, teacher.proj_norm, mp_devices)
+        pipeline = RenderPipeline(torch, teacher.proj_norm, mp_devices,
+                                  checkpoint_render, memory_report)
+        memory_report('model initialization')
         print('[U3-A0 MP] render stages', mp_devices, 'detector', device)
     for parameter in model.parameters():
         parameter.requires_grad_(False)
@@ -315,6 +393,8 @@ def main():
                       seed=0, global_batch_size=1, lr=1e-6, max_steps=200,
                       warmup_steps=20, source=SOURCE)
     if pipeline:
+        provenance['render_checkpoint'] = checkpoint_render
+        provenance['attention_window_chunk'] = 0
         provenance['model_parallel'] = dict(devices=mp_devices,
                                             steps=[[1, 2], [3, 4], [5, 6]],
                                             detector_device=mp_devices[-1],
@@ -359,13 +439,18 @@ def main():
 
     def losses(images, metas, targets):
         p6 = render(images, targets)
+        memory_report('backbone begin')
         features = teacher.back_norm_w_snorm(p6)
+        memory_report('backbone complete')
         # Only root flags select loss branches. Children keep eval behavior.
         teacher.rpn_norm.training = True
         teacher.box_head_norm.training = True
         try:
+            memory_report('RPN loss begin')
             proposals, rpn, _, _ = teacher.rpn_norm(images, features, metas, targets)
+            memory_report('ROI loss begin')
             roi = teacher.box_head_norm(features, proposals, metas, targets)[1]
+            memory_report('ROI loss complete')
         finally:
             teacher.rpn_norm.training = False
             teacher.box_head_norm.training = False
@@ -438,6 +523,7 @@ def main():
                     hook.remove()
             stats = {}
             for key, term in terms.items():
+                memory_report('G0 ' + key + ' gradient')
                 grad, = torch.autograd.grad(term, p6, retain_graph=True, allow_unused=True)
                 if grad is None:
                     raise RuntimeError('Disconnected loss ' + key)
@@ -459,9 +545,11 @@ def main():
                                 raise RuntimeError('Renderer replica disconnected from master')
                             local.append(value)
                     replica_params.extend(local)
+            memory_report('G0 combined gradient begin')
             grads = torch.autograd.grad(
                 total, tuple(step_outputs) + tuple(parameters) + tuple(replica_params),
                 allow_unused=True)
+            memory_report('G0 combined gradient complete')
             if pipeline:
                 width = len(parameters)
                 master_grads = grads[6:6 + width]
@@ -589,13 +677,16 @@ def main():
         optimizer.zero_grad()
         _, terms = losses(images, metas, targets)
         total = sum(terms.values())
+        memory_report('G1 backward begin')
         total.backward()
+        memory_report('G1 backward complete')
         if pipeline:
             pipeline.clear()
         norm = grad_norm([parameter.grad for parameter in parameters])
         if norm <= 0:
             raise RuntimeError('No AHDR gradient')
         optimizer.step()
+        memory_report('G1 optimizer step')
         scheduler.step()
         delta = grad_norm([value.detach().cpu() - base
                            for value, base in zip(parameters, initial)])
