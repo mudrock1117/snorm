@@ -48,3 +48,23 @@ SNORM_U3_A0_GRAD_AUDIT=0 python train_u3_a0_detection_finetune.py --config-file 
 Each forward uses differentiable PyTorch replication of one renderer. Steps 1–2, 3–4 and 5–6 execute on the first, second and third configured devices, respectively. SNorm candidate generation and blends stay on the third GPU with the frozen detector. Differentiable device copies connect the recurrent renders and preserve the original blending arithmetic. Backpropagation reduces replica gradients to master parameters on the first GPU. AdamW sees those master parameters only. The regular teacher and renderer state dictionaries retain their existing keys and contain no per-device replica copies.
 
 G0 checks stage placement, gradient contribution reduction, all four detection losses, six recurrent render gradients and frozen teacher state. The no-grad comparison executes the original U1 inference entry with all six renders on the third device. It reports exact equality, maximum and mean absolute errors and requires allclose with atol=1e-5 and rtol=1e-5 if exact equality fails. G0 reports each GPU's peak allocated and reserved bytes. Provenance records CUDA visibility, stage mapping and detector placement, so single-GPU G0 cannot authorize three-GPU G1. Peak balance and legacy PyTorch multi-device autograd must be checked on the server.
+
+## Activation checkpointing for three GPUs
+
+```bash
+export CUDA_VISIBLE_DEVICES=1,2,3
+export SNORM_U3_A0_DETECTION_FINETUNE=1
+export SNORM_U3_A0_MODEL_PARALLEL=1
+export SNORM_U3_A0_MP_DEVICES=0,1,2
+export SNORM_U3_A0_RENDER_CHECKPOINT=1
+CFG=configs/dbias/city_2_foggy/domain_det_s0_moe_bn_color_train800_test800.yaml
+python -m u3_render_recompute_test --cuda
+SNORM_U3_A0_GRAD_AUDIT=1 python train_u3_a0_detection_finetune.py --config-file "$CFG"
+SNORM_U3_A0_GRAD_AUDIT=0 python train_u3_a0_detection_finetune.py --config-file "$CFG"
+```
+
+The switch defaults to off. The custom autograd boundary saves the three inputs and explicit replica parameter references. Backward recreates local input leaves and differentiates the unchanged eval renderer, returning gradients for both inputs and replica parameters. Broadcast backward reduces replica gradients into one master. This path relies on the deterministic eval renderer and does not call PyTorch's legacy reentrant checkpoint wrapper. G0 differentiates each loss only up to P6, then performs one combined traversal of all six render boundaries and verifies replica gradient reduction. Formal parity runs uncheckpointed under no_grad. Provenance includes the checkpoint setting and window chunk size (zero).
+
+The Step2 OOM occurs before detector work, as another LocalWindowAttention QKV allocation overlaps saved Step1 activations. A padded level H×W with window side w, width C and FP32 uses approximately 12·Hp·Wp·C bytes for QKV and 4·Hp·Wp·w² bytes per logits or probability matrix at batch one. Levels are approximately (H,W,64,w=8), (H/2,W/2,128,w=4) and (H/4,W/4,256,w=2). Both image inputs run attention. Softmax and the output projection add further temporaries. Checkpointing removes long-lived renderer interiors, not the instantaneous single-render peak. Per-step RGB outputs and replica tensor references remain necessary for recurrence and G0 audits. SNorm candidates and final feature dict remain on the third GPU. Historical A3/CDFKD/D1 recomputation helpers are not activated. Window chunking and detector recomputation are deferred pending measured peaks.
+
+Run the CPU helper with `python -m u3_render_recompute_test`. The server-only CUDA test compares real small AHDR renders with and without recomputation, and verifies three-device gradients. G0/G1 report allocated, reserved and peak memory by stage. Checkpoints keep the existing one-teacher layout. Inference can load that teacher state into the original U1 identity model with no model-parallel switches.
