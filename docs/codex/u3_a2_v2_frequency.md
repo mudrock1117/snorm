@@ -77,7 +77,7 @@ one GPU per independent process. GPU 0 is excluded.
 
 ```bash
 : "${CFG:?Set CFG to the exact A0 detector YAML}"
-log_dir=$(mktemp -d)
+log_dir=$(mktemp -d) || exit 1
 preflight() {
     CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES="$1" \
       python -u train_u3_a2_v2_frequency.py --enable-u3-a2-v2 --gpu-preflight \
@@ -87,13 +87,29 @@ preflight 1 high & p1=$!
 preflight 2 low & p2=$!
 preflight 3 joint & p3=$!
 failed=0
-for pid in "$p1" "$p2" "$p3"; do
-    wait "$pid" || failed=1
-done
-preflight 1 spatial || failed=1
-grep -H '^\[PREFLIGHT RESULT\]' "$log_dir"/*.log
+report() {
+    local mode="$1" status="$2"
+    if [ "$status" -ne 0 ]; then
+        failed=1
+    fi
+    printf 'mode=%s exit=%s log=%s\n' "$mode" "$status" "$log_dir/$mode.log"
+    grep '^\[PREFLIGHT RESULT\]' "$log_dir/$mode.log" || :
+}
+wait "$p1" && report high 0 || report high "$?"
+wait "$p2" && report low 0 || report low "$?"
+wait "$p3" && report joint 0 || report joint "$?"
+preflight 1 spatial && report spatial 0 || report spatial "$?"
 printf 'exit_failure=%s logs=%s\n' "$failed" "$log_dir"
+exit "$failed"
 ```
+
+Save the block as a standalone Bash script and run `bash -n preflight.sh`
+to check syntax. To verify exit propagation without GPUs, run the same script
+with `CFG=dummy.yaml` and a temporary `python` stub first on `PATH`. Have the
+stub return 0 for every mode, then repeat with exit 7 for exactly one mode
+at a time. Check the script exit status immediately: expect 0 for all-success
+and 1 for each injected failure. Every run should report all four modes,
+including Spatial after a failure in a parallel mode.
 
 The preflight uses the first deterministically shuffled source-train sample
 for all arms, verifies the 800 resize configuration and reports the actual
