@@ -117,6 +117,11 @@ def main(strategy=None):
     args = parser.parse_args()
     output = OUTPUT if strategy is None else strategy.output(args)
     prefix = PREFIX if strategy is None else 'proj_norm.frequency_gate.'
+    preflight = getattr(args, 'gpu_preflight', False)
+    if preflight:
+        from u3_a2_v2_preflight import validate_gpu
+        require(not args.resume, 'GPU preflight does its own isolated resume')
+        validate_gpu(os.environ.get('CUDA_VISIBLE_DEVICES'), os.environ.get('CUDA_DEVICE_ORDER'))
     for key in (a0.MP, a0.CHECKPOINT, a0.ATTENTION_CHECKPOINT, a0.AUDIT):
         require(os.environ.get(key, '0') == '0', 'Conflicting switch ' + key)
     os.environ[a0.SWITCH] = '1'
@@ -142,6 +147,9 @@ def main(strategy=None):
 
     cfg.merge_from_file(args.config_file)
     cfg.freeze()
+    if preflight:
+        from u3_a2_v2_preflight import validate_resize
+        validate_resize(cfg.INPUT.TRANSFORMS_TEST)
     require(list(cfg.DATASETS.TRAINS) == [a0.SOURCE] and not cfg.MODEL.MASK_ON
             and cfg.MODEL.MODE.PJOTYPE == 'NBIAS', 'Unexpected source/model config')
     for key in ('C1_SOURCE_DIVERSIFICATION', 'SELECTIVE_AHDR', 'B2_OBJECT_AWARE',
@@ -203,6 +211,17 @@ def main(strategy=None):
         weight_decay=cfg.SOLVER.WEIGHT_DECAY, trainable_tensors=len(params), trainable_elements=sum(p.numel() for p in params))
     if strategy is not None:
         protocol['frequency_mode'] = args.mode
+    if preflight:
+        from u3_a2_v2_preflight import run
+        order = list(train)
+        random.Random(0).shuffle(order)
+        sample_id = order[0]
+        loader = DataLoader(dataset, batch_size=1, sampler=[indices[sample_id]],
+                            num_workers=0, collate_fn=reference.collate_fn,
+                            generator=torch.Generator().manual_seed(0))
+        run(strategy, model, optimizer, scheduler, protocol, size, frozen, lr,
+            next(iter(loader)), sample_id, device)
+        return
     if not args.resume:
         os.makedirs(output, exist_ok=False)
         for name in ('checkpoints', 'logs', 'evaluation'):

@@ -81,6 +81,7 @@ class Experiment:
 
     def add_arguments(self, parser):
         parser.add_argument('--mode', choices=MODES, required=True)
+        parser.add_argument('--gpu-preflight', action='store_true')
 
     def output(self, args):
         return os.path.join('./debug/city_2_foggy', self.experiment, args.mode)

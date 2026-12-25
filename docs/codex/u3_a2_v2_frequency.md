@@ -67,3 +67,54 @@ support counts. This evaluation plan is not an automated evaluation entry.
 D1 established connectivity and showed that ROI sampling confounds loss
 changes. It provides no AP evidence and does not establish that either
 frequency band is preferable.
+
+## GPU preflight
+
+From the Linux repository root, set `CFG` to the exact A0 detector YAML.
+Verify the GPU numbering with `nvidia-smi` before launching. Run this Bash
+function on physical GPUs 1–3; it sets PCI bus ordering and exposes exactly
+one GPU per independent process. GPU 0 is excluded.
+
+```bash
+: "${CFG:?Set CFG to the exact A0 detector YAML}"
+log_dir=$(mktemp -d)
+preflight() {
+    CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES="$1" \
+      python -u train_u3_a2_v2_frequency.py --enable-u3-a2-v2 --gpu-preflight \
+      --config-file "$CFG" --mode "$2" >"$log_dir/$2.log" 2>&1
+}
+preflight 1 high & p1=$!
+preflight 2 low & p2=$!
+preflight 3 joint & p3=$!
+failed=0
+for pid in "$p1" "$p2" "$p3"; do
+    wait "$pid" || failed=1
+done
+preflight 1 spatial || failed=1
+grep -H '^\[PREFLIGHT RESULT\]' "$log_dir"/*.log
+printf 'exit_failure=%s logs=%s\n' "$failed" "$log_dir"
+```
+
+The preflight uses the first deterministically shuffled source-train sample
+for all arms, verifies the 800 resize configuration and reports the actual
+unpadded image size (which can reflect the configured long-edge limit).
+Forward time includes AHDR and the detector. Backward time includes four
+loss-to-P6 connectivity probes and the summed-loss backward. Peaks cover the
+whole process on the visible GPU from parity through checkpoint reload.
+One disposable optimizer step exercises the production Adam/scheduler
+checkpoint path in an automatically cleaned temporary directory. The
+initial gate is restored, and the full model checksum is rechecked before
+printing PASS. No formal output directory is created.
+
+### Acceptance report template
+
+Record Git SHA, A0 SHA256, config/manifest hashes, numerical backend and
+sample ID from the result JSON. Record the exception and last logged phase
+if a mode fails. A mode passes only with exit status zero and a PASS result.
+
+| Mode | Physical GPU | Image size | A0 parity | Four losses / gate gradient | Frozen state | Forward / backward seconds | Peak allocated / reserved bytes | Resume parity | Status |
+|---|---:|---|---|---|---|---|---|---|---|
+| High | 1 | | | | | | | | Pending |
+| Low | 2 | | | | | | | | Pending |
+| Joint | 3 | | | | | | | | Pending |
+| Spatial | 1 | | | | | | | | Pending |
