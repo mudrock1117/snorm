@@ -5,6 +5,7 @@ import os
 import random
 import re
 
+import numpy as np
 import torch
 
 import diagnose_u3_a1_frequency as d0
