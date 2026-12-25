@@ -1,0 +1,278 @@
+{
+  "checkpoint": "./debug/city_2_foggy/U3_A0_DetectionFinetune/a0_initial.pth",
+  "checkpoint_sha256": "36b5c726b3062a0dd787015a60cf25c99f359e7b921cb2a9a735837a996a580f",
+  "completed": 8,
+  "d0_manifest_sha256": "07651c9bb19528497519adc3f4dad1c28b7ca0f55cdd759fbb010a0bd46d622f",
+  "d0_sha": "dcb90d30d23da2af29d6573baefdd1dec83a44cc",
+  "d1_commit_base": "dcb90d30d23da2af29d6573baefdd1dec83a44cc",
+  "devices": [
+    0,
+    1,
+    2
+  ],
+  "diagnostic_commit": "d6f6a5811d765eba25d9654e4a34d90a26f07ae5",
+  "experiment": "U3-A1-D1",
+  "final_checksum": "3c3fb4b738cbd4fdda4d82b3e39c85a7ab16bc092cdb071585916a240e724a6d",
+  "gate_domain": "tanh(a) on valid pixels, zero for padding",
+  "git_sha": "d6f6a5811d765eba25d9654e4a34d90a26f07ae5",
+  "gpu_names": [
+    "NVIDIA GeForce RTX 3090",
+    "NVIDIA GeForce RTX 3090",
+    "NVIDIA GeForce RTX 3090"
+  ],
+  "initial_checksum": "3c3fb4b738cbd4fdda4d82b3e39c85a7ab16bc092cdb071585916a240e724a6d",
+  "input_path": "ASAN_A0 identity, ASAN absent",
+  "interventions": [
+    [
+      "S5",
+      -0.5
+    ],
+    [
+      "S5",
+      -0.25
+    ],
+    [
+      "S5",
+      -0.1
+    ],
+    [
+      "S5",
+      -0.05
+    ],
+    [
+      "S5",
+      -0.01
+    ],
+    [
+      "S5",
+      0.01
+    ],
+    [
+      "S5",
+      0.05
+    ],
+    [
+      "S5",
+      0.1
+    ],
+    [
+      "S5",
+      0.25
+    ],
+    [
+      "S5",
+      0.5
+    ],
+    [
+      "S56",
+      -0.5
+    ],
+    [
+      "S56",
+      -0.25
+    ],
+    [
+      "S56",
+      -0.1
+    ],
+    [
+      "S56",
+      -0.05
+    ],
+    [
+      "S56",
+      -0.01
+    ],
+    [
+      "S56",
+      0.01
+    ],
+    [
+      "S56",
+      0.05
+    ],
+    [
+      "S56",
+      0.1
+    ],
+    [
+      "S56",
+      0.25
+    ],
+    [
+      "S56",
+      0.5
+    ],
+    [
+      "S6",
+      -0.5
+    ],
+    [
+      "S6",
+      -0.25
+    ],
+    [
+      "S6",
+      -0.1
+    ],
+    [
+      "S6",
+      -0.05
+    ],
+    [
+      "S6",
+      -0.01
+    ],
+    [
+      "S6",
+      0.01
+    ],
+    [
+      "S6",
+      0.05
+    ],
+    [
+      "S6",
+      0.1
+    ],
+    [
+      "S6",
+      0.25
+    ],
+    [
+      "S6",
+      0.5
+    ]
+  ],
+  "levels": [
+    -0.5,
+    -0.25,
+    -0.1,
+    0.0,
+    0.1,
+    0.25,
+    0.5
+  ],
+  "m3": true,
+  "manifest_seed": 0,
+  "rng": "per-image paired Python/NumPy/CPU/all visible CUDA",
+  "sampler_contract": [
+    "RPN matched indices, encoded targets, anchor labels and positive/negative masks",
+    "ROI boxes, matched labels, regression targets, masks and positive/negative slots",
+    "New features/logits for both arms; proposal shifts are native post-NMS"
+  ],
+  "seed": 0,
+  "settings": {
+    "SNORM_ABLATION": "full",
+    "SNORM_EMA": "0.85",
+    "SNORM_EXPERIMENT": "ASAN_A0",
+    "SNORM_INPUT_NORMALIZER": "identity",
+    "SNORM_KERNEL_MODE": "default",
+    "SNORM_RES_W": "0.6",
+    "SNORM_STEP6_SRC": "5",
+    "SNORM_STEPS": "6"
+  },
+  "source": "bdd_daytime_clear_train",
+  "spatial_protocol": {
+    "control": "match gate L2 to smallest nonempty region",
+    "mode": "S56",
+    "raw": 0.25
+  },
+  "stage": "pilot",
+  "stage_count": 8,
+  "stages": [
+    [
+      1,
+      2
+    ],
+    [
+      3,
+      4
+    ],
+    [
+      5,
+      6
+    ]
+  ],
+  "strict_backend": {
+    "cuda": "11.1",
+    "cuda.matmul.allow_tf32": false,
+    "cudnn": 8005,
+    "cudnn.allow_tf32": false,
+    "cudnn.benchmark": false,
+    "cudnn.deterministic": true,
+    "pytorch": "1.9.1+cu111",
+    "strict_fp32": true
+  },
+  "test_transforms": "[{'name': 'resize', 'min_size': 800}, {'name': 'normalize', 'mean': [0.5, 0.5, 0.5], 'std': [0.5, 0.5, 0.5], 'to_01': True}, {'name': 'collect'}]",
+  "training": {
+    "attention_checkpoint": true,
+    "attention_window_chunk": 0,
+    "base_sha256": "35ef88920562a5175bc9e2f0300dda5490a884c22fb6821da5dac6a914bad4a9",
+    "config_sha256": "86867680082757e7194850ec35e3add97ce32e92e49043688a56e250b2f531dd",
+    "git_sha": "4ad45dcae3b7e893da5ea505268cf5232c49e4d3",
+    "global_batch_size": 1,
+    "gpu_devices": [
+      {
+        "index": 0,
+        "model": "NVIDIA GeForce RTX 3090"
+      },
+      {
+        "index": 1,
+        "model": "NVIDIA GeForce RTX 3090"
+      },
+      {
+        "index": 2,
+        "model": "NVIDIA GeForce RTX 3090"
+      }
+    ],
+    "initial_teacher_sha256": "3e994ce021b41df2b3a5d31d39fb2c20d24e8fb4730fd36c891ebbabddc718b6",
+    "lr": 1e-06,
+    "manifest_sha256": "f638178103f4be50d6aabe974eeb050f039a58e48087deed00a4512fd21136f4",
+    "max_steps": 200,
+    "model_parallel": {
+      "detector_device": 2,
+      "devices": [
+        0,
+        1,
+        2
+      ],
+      "implementation": "differentiable_replicate",
+      "steps": [
+        [
+          1,
+          2
+        ],
+        [
+          3,
+          4
+        ],
+        [
+          5,
+          6
+        ]
+      ],
+      "visible_devices": "1,2,3"
+    },
+    "numeric_backend": {
+      "cuda": "11.1",
+      "cuda.matmul.allow_tf32": false,
+      "cudnn": 8005,
+      "cudnn.allow_tf32": false,
+      "cudnn.benchmark": false,
+      "cudnn.deterministic": true,
+      "pytorch": "1.9.1+cu111",
+      "strict_fp32": true
+    },
+    "render_checkpoint": true,
+    "seed": 0,
+    "source": "bdd_daytime_clear_train",
+    "warmup_steps": 20
+  },
+  "visible": "1,2,3",
+  "widths": [
+    0.01,
+    0.05,
+    0.1
+  ]
+}

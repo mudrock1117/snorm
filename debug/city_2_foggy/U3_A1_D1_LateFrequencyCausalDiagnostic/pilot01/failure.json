@@ -1,0 +1,22 @@
+{
+  "completed": 0,
+  "error": "A0 source, config or checkpoint mismatch",
+  "peaks": [
+    {
+      "allocated": 0,
+      "device": 0,
+      "reserved": 0
+    },
+    {
+      "allocated": 0,
+      "device": 1,
+      "reserved": 0
+    },
+    {
+      "allocated": 0,
+      "device": 2,
+      "reserved": 0
+    }
+  ],
+  "stage": "setup"
+}

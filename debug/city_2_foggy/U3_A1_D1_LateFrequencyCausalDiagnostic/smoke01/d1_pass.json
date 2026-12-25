@@ -1,0 +1,160 @@
+{
+  "checksum": "3c3fb4b738cbd4fdda4d82b3e39c85a7ab16bc092cdb071585916a240e724a6d",
+  "connected": true,
+  "d0_manifest_sha256": "07651c9bb19528497519adc3f4dad1c28b7ca0f55cdd759fbb010a0bd46d622f",
+  "engineering": "PASS",
+  "fixed_sha256": "9983c8f67863be6bb9136b97293c132d81d80bdeff79e87205f1cd45074b309d",
+  "frozen": true,
+  "git_sha": "d6f6a5811d765eba25d9654e4a34d90a26f07ae5",
+  "ids": [
+    "93c5307f-a8f531cf",
+    "a17b173a-f3e0c23c"
+  ],
+  "images": 2,
+  "initial_checksum": "3c3fb4b738cbd4fdda4d82b3e39c85a7ab16bc092cdb071585916a240e724a6d",
+  "interventions": [
+    [
+      "S5",
+      -0.5
+    ],
+    [
+      "S5",
+      -0.25
+    ],
+    [
+      "S5",
+      -0.1
+    ],
+    [
+      "S5",
+      -0.05
+    ],
+    [
+      "S5",
+      -0.01
+    ],
+    [
+      "S5",
+      0.01
+    ],
+    [
+      "S5",
+      0.05
+    ],
+    [
+      "S5",
+      0.1
+    ],
+    [
+      "S5",
+      0.25
+    ],
+    [
+      "S5",
+      0.5
+    ],
+    [
+      "S56",
+      -0.5
+    ],
+    [
+      "S56",
+      -0.25
+    ],
+    [
+      "S56",
+      -0.1
+    ],
+    [
+      "S56",
+      -0.05
+    ],
+    [
+      "S56",
+      -0.01
+    ],
+    [
+      "S56",
+      0.01
+    ],
+    [
+      "S56",
+      0.05
+    ],
+    [
+      "S56",
+      0.1
+    ],
+    [
+      "S56",
+      0.25
+    ],
+    [
+      "S56",
+      0.5
+    ],
+    [
+      "S6",
+      -0.5
+    ],
+    [
+      "S6",
+      -0.25
+    ],
+    [
+      "S6",
+      -0.1
+    ],
+    [
+      "S6",
+      -0.05
+    ],
+    [
+      "S6",
+      -0.01
+    ],
+    [
+      "S6",
+      0.01
+    ],
+    [
+      "S6",
+      0.05
+    ],
+    [
+      "S6",
+      0.1
+    ],
+    [
+      "S6",
+      0.25
+    ],
+    [
+      "S6",
+      0.5
+    ]
+  ],
+  "nonfinite": false,
+  "peak": [
+    {
+      "allocated": 6076938240,
+      "device": 0,
+      "reserved": 6364856320
+    },
+    {
+      "allocated": 6075887104,
+      "device": 1,
+      "reserved": 6354370560
+    },
+    {
+      "allocated": 16012734464,
+      "device": 2,
+      "reserved": 16787701760
+    }
+  ],
+  "pilot_sha256": null,
+  "sampling_replayed": true,
+  "scientific_support": "UNASSESSED",
+  "stage": "smoke",
+  "zero_parity": true
+}
