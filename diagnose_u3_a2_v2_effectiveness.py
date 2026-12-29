@@ -105,7 +105,8 @@ def render(teacher, images, targets, multiplier, observations, meta=None, step_c
             teacher.prev_norm(images), targets, stride=8, moe_mode=7)[0]
 
     with scaled_blend(multiplier, observations, meta, images.shape[-2:]):
-        return v2.late_render(teacher.proj_norm, run, box_blur,\n                             step_coefficients=step_coefficients)
+        return v2.late_render(teacher.proj_norm, run, box_blur,
+                             step_coefficients=step_coefficients)
 
 
 def loss_numbers(terms):
@@ -439,6 +440,8 @@ def run(args, root):
 
     checkpoint_records = {}
     modulation_rows = []
+    propagation_rows = []
+    gradient_rows = []
     scale_rows = []
     stage = ['checkpoint_audit']
     try:
@@ -462,27 +465,49 @@ def run(args, root):
                         'Unexpected source sample or transform')
                 images = images.to('cuda:0')
                 targets = [target.to('cuda:0') for target in targets]
-                stage[0] = 'modulation ' + arm + ' ' + selected[index]
-                observations = []
-                with torch.no_grad():
-                    p6 = render(model.teacher, images, targets, None, observations, meta)
-                require(len(observations) == 2,
-                        'Expected exactly Step5 and Step6 modulation observations')
+                teacher = model.teacher
+                stage[0] = 'feature propagation ' + arm + ' ' + selected[index]
+                paired_rng = rng_state()
+                restore_rng(paired_rng)
+                baseline_events, baseline_losses, _ = propagation_pass(
+                    teacher, images, metas, targets, 0, meta)
+                restore_rng(paired_rng)
+                active_events, active_losses, observations = propagation_pass(
+                    teacher, images, metas, targets, None, meta)
+                propagation = compare_propagation(
+                    baseline_events, active_events, meta, images.shape[-2:])
+                propagation_rows.append(dict(
+                    id=selected[index], arm=arm, tensors=propagation,
+                    baseline_losses=baseline_losses, modulated_losses=active_losses,
+                    loss_delta=dict((key, active_losses[key] - baseline_losses[key])
+                                    for key in baseline_losses)))
                 for step_index, item in enumerate(observations):
                     modulation_rows.append(dict(
                         id=selected[index], arm=arm, step=step_index + 5,
                         metrics=item))
-                require(a0.checksum(model.teacher, evaluation.GATE_PREFIX) ==
+                if index < 8:
+                    stage[0] = 'Step5/Step6 gradient decomposition ' + arm + ' ' + selected[index]
+                    gradients = gradient_audit(
+                        teacher, images, metas, targets, meta, active_losses, stage)
+                    gradient_rows.append(dict(
+                        id=selected[index], arm=arm, metrics=gradients))
+                require(a0.checksum(teacher, evaluation.GATE_PREFIX) ==
                         lineage['initial_teacher_sha256'],
                         'Frozen teacher changed during ' + arm)
-                del images, targets, p6
+                del images, targets, baseline_events, active_events
                 if (index + 1) % 2 == 0:
                     write_json(os.path.join(root, 'modulation_metrics.json'), modulation_rows)
+                    write_json(os.path.join(root, 'feature_propagation_metrics.json'),
+                               propagation_rows)
+                    write_json(os.path.join(root, 'gradient_decomposition_metrics.json'),
+                               gradient_rows)
             del model
             torch.cuda.empty_cache()
 
         write_json(os.path.join(root, 'checkpoint_audit.json'), checkpoint_records)
         write_json(os.path.join(root, 'modulation_metrics.json'), modulation_rows)
+        write_json(os.path.join(root, 'feature_propagation_metrics.json'), propagation_rows)
+        write_json(os.path.join(root, 'gradient_decomposition_metrics.json'), gradient_rows)
 
         # Joint scale sweep reuses the first eight deterministic source IDs,
         # matching the established D1 fixed-sampling cohort size.
@@ -568,20 +593,18 @@ def run(args, root):
         torch.cuda.empty_cache()
         summary = dict(
             stage=args.stage, samples=len(selected[:STAGES[args.stage]]),
-            modulation_rows=len(modulation_rows), scale_rows=len(scale_rows),
+            modulation_rows=len(modulation_rows), propagation_rows=len(propagation_rows),\n            gradient_rows=len(gradient_rows), scale_rows=len(scale_rows),
             arms=list(v2.MODES), multipliers=list(FACTORS),
             scientific_support='UNASSESSED',
             engineering_status='PARTIAL_NOT_ACCEPTED',
             not_implemented=[
-                'feature propagation hooks from Scale1 through Step5/Step6, Backbone/FPN, RPN and ROI',
-                'independent Step5/Step6 coefficient-gradient decomposition',
                 'full 32-image multiplier sweep (the current sweep is the first eight fixed-gradient images)',
                 'full source cohort and fixed-sampling manifest parity with an approved D1 run'])
         write_json(os.path.join(root, 'summary.json'), summary)
         with open(os.path.join(root, 'summary.txt'), 'w') as stream:
             stream.write(json.dumps(summary, sort_keys=True, indent=2) + '\n')
         write_json(os.path.join(root, 'engineering_pass.json'),
-                   dict(status='NOT_ACCEPTED', reason='Propagation and gradient audits remain unimplemented'))
+                   dict(status='NOT_ACCEPTED', reason='Full formal D0 parity, manifest and acceptance checks remain incomplete'))
     except Exception as exc:
         write_json(os.path.join(root, 'failure.json'),
                    dict(stage=stage[0], error=str(exc)))
