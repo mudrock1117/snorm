@@ -64,8 +64,9 @@ def scaled_blend(multiplier, observations, meta=None, padded_shape=None):
             mode, legacy, high, low, w0, w1, coefficients,
             multiplier=1.0 if multiplier is None else multiplier)
         native_output = original(legacy, f0, f1, w0, w1, coefficients, mode, blur, kernel)
-        require(torch.allclose(native_output, result['output'], atol=1e-6, rtol=1e-5),
-                'Diagnostic modulation does not match the V2 blend equation')
+        if multiplier is None or multiplier == 1:
+            require(torch.allclose(native_output, result['output'], atol=1e-6, rtol=1e-5),
+                    'Diagnostic modulation does not match the V2 blend equation')
         mask = (valid_mask(legacy, meta, padded_shape)
                 if meta is not None and padded_shape is not None else None)
         row = dict(
