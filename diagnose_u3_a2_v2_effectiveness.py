@@ -539,6 +539,7 @@ def run(args, root):
                                propagation_rows)
                     write_json(os.path.join(root, 'gradient_decomposition_metrics.json'),
                                gradient_rows)
+            del teacher
             del model
             torch.cuda.empty_cache()
 
@@ -634,6 +635,7 @@ def run(args, root):
                 lineage['initial_teacher_sha256'],
                 'Joint frozen teacher changed during scale sweep')
         write_json(os.path.join(root, 'scale_sweep_metrics.json'), scale_rows)
+        del teacher
         del model
         torch.cuda.empty_cache()
         summary = dict(
@@ -656,6 +658,8 @@ def run(args, root):
                    dict(stage=stage[0], error=str(exc)))
         raise
     finally:
+        if 'teacher' in locals():
+            del teacher
         if 'model' in locals():
             del model
         torch.cuda.empty_cache()
