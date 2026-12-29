@@ -264,8 +264,8 @@ def compare_propagation(baseline, modulated, meta, padded_shape):
                       if first.dim() == 4 and first.shape[0] == 1 else None)
             mask_b = (valid_mask(second, meta, padded_shape)
                       if second.dim() == 4 and second.shape[0] == 1 else None)
-            base_stats = core.tensor_stats(first.float(), mask_a, name + '/baseline')
-            active_stats = core.tensor_stats(second.float(), mask_b, name + '/modulated')
+            base_stats = core.tensor_moments(first.float(), mask_a, name + '/baseline')
+            active_stats = core.tensor_moments(second.float(), mask_b, name + '/modulated')
             item.update(baseline_rms=base_stats['rms'],
                         modulated_rms=active_stats['rms'],
                         relative_rms_change=(active_stats['rms'] - base_stats['rms']) /
@@ -274,7 +274,7 @@ def compare_propagation(baseline, modulated, meta, padded_shape):
                 delta = second.float() - first.float()
                 mask = (valid_mask(delta, meta, padded_shape)
                         if delta.dim() == 4 and delta.shape[0] == 1 else None)
-                delta_stats = core.tensor_stats(delta, mask, name + '/delta')
+                delta_stats = core.tensor_moments(delta, mask, name + '/delta')
                 item.update(delta_rms=delta_stats['rms'],
                             relative_delta_rms=delta_stats['rms'] /
                             max(base_stats['rms'], core.EPS))
