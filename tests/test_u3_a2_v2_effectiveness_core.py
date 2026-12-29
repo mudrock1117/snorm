@@ -78,6 +78,17 @@ class CoreTests(unittest.TestCase):
         self.assertFalse(torch.any(mask[:, :, 2:, :]))
         self.assertFalse(torch.any(mask[:, :, :, 6:]))
 
+    def test_tree_equal_compares_nested_sampler_structures(self):
+        first = ([torch.tensor([True, False])],
+                 [torch.tensor([False, True])])
+        same = ([torch.tensor([True, False])],
+                [torch.tensor([False, True])])
+        changed = ([torch.tensor([True, True])],
+                   [torch.tensor([False, True])])
+        self.assertTrue(core.tree_equal(first, same))
+        self.assertFalse(core.tree_equal(first, changed))
+        self.assertFalse(core.tree_equal(first, (first[0],)))
+
     def test_gradient_additivity(self):
         shared = torch.tensor([1., -2., 3.])
         g5 = torch.tensor([2., -1., 1.])
