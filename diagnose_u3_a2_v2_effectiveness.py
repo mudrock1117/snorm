@@ -175,12 +175,14 @@ def setup(args):
     torch.cuda.manual_seed_all(0)
 
     from detection.config import cfg
-    from detection.data.build import build_data_loaders
+    from detection.data.build import DATASETS, build_data_loaders
     from detection.modeling.build import build_detectors
+    from u3_a2_v2_preflight import validate_resize
     from torch.utils.data import DataLoader
 
     cfg.merge_from_file(args.config_file)
     cfg.freeze()
+    validate_resize(cfg.INPUT.TRANSFORMS_TEST)
     require(list(cfg.DATASETS.TRAINS) == [a0.SOURCE]
             and not cfg.MODEL.MASK_ON and cfg.MODEL.MODE.PJOTYPE == 'NBIAS',
             'Unexpected source/model configuration')
@@ -200,7 +202,13 @@ def setup(args):
         initial_model.teacher, initial_state, config_hash)
     del initial_model
     manifest = read_json(manifest_path)
+    require(lineage['manifest_sha256'] == a0.sha_file(manifest_path),
+            'A0 source manifest SHA256 mismatch')
     train_ids = list(map(str, manifest['train_ids']))
+    holdout_ids = list(map(str, manifest['holdout_ids']))
+    require(train_ids and len(train_ids) == len(set(train_ids))
+            and not set(train_ids).intersection(holdout_ids),
+            'Invalid source train/holdout split')
     selected = random.Random(0).sample(sorted(train_ids), 32)
     require(len(selected) == len(set(selected)) == 32,
             'Invalid deterministic source cohort')
@@ -210,9 +218,11 @@ def setup(args):
         distributed=False, num_workers=0)[0]
     dataset = loader.dataset
     ids = list(map(str, dataset.ids))
+    source = DATASETS[a0.SOURCE]
     require(dataset.dataset_name == a0.SOURCE and len(ids) == len(dataset)
-            and len(ids) == len(set(ids)) and set(selected).issubset(set(ids)),
-            'Source dataset identity or cohort mismatch')
+            and len(ids) == len(set(ids)) and set(selected).issubset(set(ids))
+            and a0.manifest(source['root'], source['split'], ids) == manifest,
+            'Source dataset identity, split manifest or cohort mismatch')
     lookup = dict((value, index) for index, value in enumerate(ids))
     subset = DataLoader(
         dataset, batch_size=1,
