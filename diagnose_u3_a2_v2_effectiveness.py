@@ -287,7 +287,7 @@ def propagation_pass(teacher, images, metas, targets, multiplier, meta):
     return events, losses, observations
 
 
-def gradient_audit(teacher, images, metas, targets, meta, reference_losses, stage):
+def gradient_audit(teacher, images, metas, targets, meta, stage):
     """Differentiate one loss through separate Step5/Step6 gate inputs and shared input."""
     gate = teacher.proj_norm.frequency_gate.coefficients
     original = gate.detach()
@@ -296,13 +296,22 @@ def gradient_audit(teacher, images, metas, targets, meta, reference_losses, stag
     shared = original.clone().requires_grad_(True)
     rng = rng_state()
 
+    stage[0] = 'native V2 gradient-forward parity'
+    restore_rng(rng)
+    with torch.no_grad():
+        native_p6 = render(teacher, images, targets, None, [], meta)
+        native_terms = freq.detection(teacher, images, metas, targets, native_p6)
+        native_losses = loss_numbers(native_terms)
+    del native_terms, native_p6
+
     stage[0] = 'independent Step5/Step6 gradient forward'
+    restore_rng(rng)
     with torch.enable_grad():
         p6 = render(teacher, images, targets, None, [], meta,
                     step_coefficients=(step5, step6))
         independent_terms = freq.detection(teacher, images, metas, targets, p6)
         independent_losses = loss_numbers(independent_terms)
-        for key, value in reference_losses.items():
+        for key, value in native_losses.items():
             require(abs(independent_losses[key] - value) <=
                     1e-6 + 1e-5 * abs(value),
                     'Independent-gradient forward parity failed: ' + key)
@@ -327,7 +336,7 @@ def gradient_audit(teacher, images, metas, targets, meta, reference_losses, stag
                            step_coefficients=(shared, shared))
         shared_terms = freq.detection(teacher, images, metas, targets, shared_p6)
         shared_losses = loss_numbers(shared_terms)
-        for key, value in reference_losses.items():
+        for key, value in native_losses.items():
             require(abs(shared_losses[key] - value) <=
                     1e-6 + 1e-5 * abs(value),
                     'Shared-gradient forward parity failed: ' + key)
@@ -516,7 +525,7 @@ def run(args, root):
                 if index < 8:
                     stage[0] = 'Step5/Step6 gradient decomposition ' + arm + ' ' + selected[index]
                     gradients = gradient_audit(
-                        teacher, images, metas, targets, meta, active_losses, stage)
+                        teacher, images, metas, targets, meta, stage)
                     gradient_rows.append(dict(
                         id=selected[index], arm=arm, metrics=gradients))
                 require(a0.checksum(teacher, evaluation.GATE_PREFIX) ==
