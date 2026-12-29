@@ -141,18 +141,6 @@ def capture_tree(value):
 
 
 
-def tree_equal(first, second):
-    if torch.is_tensor(first) and torch.is_tensor(second):
-        return torch.equal(first, second)
-    if isinstance(first, (tuple, list)) and isinstance(second, type(first)):
-        return len(first) == len(second) and all(
-            tree_equal(left, right) for left, right in zip(first, second))
-    if isinstance(first, dict) and isinstance(second, dict):
-        return set(first) == set(second) and all(
-            tree_equal(first[key], second[key]) for key in first)
-    return first == second
-
-
 def flatten_tree(value, prefix=''):
     result = {}
     if torch.is_tensor(value):
@@ -565,13 +553,13 @@ def run(args, root):
                         baseline_sampling['rpn_match'], active_sampling['rpn_match']),
                     rpn_labels_equal=torch.equal(
                         baseline_sampling['rpn_labels'], active_sampling['rpn_labels']),
-                    rpn_samples_equal=tree_equal(
+                    rpn_samples_equal=core.tree_equal(
                         baseline_sampling['rpn_samples'], active_sampling['rpn_samples']),
                     roi_match_equal=torch.equal(
                         baseline_sampling['roi_match'], active_sampling['roi_match']),
                     roi_labels_equal=torch.equal(
                         baseline_sampling['roi_labels'], active_sampling['roi_labels']),
-                    roi_samples_equal=tree_equal(
+                    roi_samples_equal=core.tree_equal(
                         baseline_sampling['roi_samples'], active_sampling['roi_samples']))
                 require(all(fixed_sampling.values()),
                         'Feature propagation fixed-sampling replay mismatch')
