@@ -13,6 +13,12 @@ class BaselineErrorAnalysisCoreTest(unittest.TestCase):
         self.assertEqual([item['type'] for item in events], ['true_positive'])
         core.assert_accounting(events, 1, 1)
 
+    def test_zero_based_first_dataset_class_is_valid(self):
+        events = core.match_image(
+            [[0, 0, 10, 10]], [0], [0.9],
+            [[0, 0, 10, 10]], [0])
+        self.assertEqual(events[0]['type'], 'true_positive')
+
     def test_false_negative(self):
         events = core.match_image(
             [], [], [], [[0, 0, 10, 10]], [1])

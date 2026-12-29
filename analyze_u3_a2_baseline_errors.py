@@ -310,6 +310,14 @@ def analyze_domain(alias, dataset_name, dataset, prediction_path, root,
         pred_scores = _array(pred['scores'], np.float32).reshape(-1)
         if not (len(pred_boxes) == len(pred_labels) == len(pred_scores)):
             raise RuntimeError('Prediction array lengths differ for ' + image_id)
+        if (pred_labels.size and (
+                (pred_labels < 0).any()
+                or (pred_labels >= len(dataset.CLASSES)).any())):
+            raise RuntimeError('Prediction label outside dataset class map: ' + image_id)
+        if (gt_labels.size and (
+                (gt_labels < 0).any()
+                or (gt_labels >= len(dataset.CLASSES)).any())):
+            raise RuntimeError('GT label outside dataset class map: ' + image_id)
         if not np.isfinite(pred_boxes).all() or not np.isfinite(pred_scores).all():
             raise RuntimeError('Non-finite prediction for ' + image_id)
         image_path = _image_path(dataset, img_info, root)
@@ -427,6 +435,7 @@ def analyze_domain(alias, dataset_name, dataset, prediction_path, root,
 
         image_counts = core.assert_accounting(
             image_events, len(gt_boxes), len(pred_boxes))
+        image_counts['images'] = 1
         record = {
             'image_id': image_id,
             'counts': image_counts,
@@ -480,9 +489,10 @@ def analyze_domain(alias, dataset_name, dataset, prediction_path, root,
         raise RuntimeError('Project VOC evaluator returned non-finite mAP')
     observed_class_ids = set(
         int(value) for labels in gt_labels_all + pred_labels_all
-        for value in labels.tolist() if int(value) > 0)
+        for value in labels.tolist()
+        if 0 <= int(value) < len(dataset.CLASSES))
     active_class_ids = set(
-        class_id for class_id in range(1, len(dataset.CLASSES))
+        class_id for class_id in range(0, len(dataset.CLASSES))
         if (not hasattr(dataset, 'IS_USE')
             or class_id >= len(dataset.IS_USE)
             or bool(dataset.IS_USE[class_id])))

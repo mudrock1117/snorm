@@ -75,7 +75,7 @@ Analyzer 重新构建项目 Fog/Night dataset，并通过 `dataset.get_annotatio
 - 每个事件的 GT/prediction index、IoU、错误类别和辅助属性；
 - 逐图 TP/FP/FN 与完整图像属性。
 
-mAP 直接调用 `detection.data.evaluations.voc_eval.eval_detection_voc`，参数固定为 IoU=0.50、`use_07_metric=False`，并传入 dataset 提供的 difficult flags（仅当所有图像均提供该字段时）。不重写或替换项目 VOC AP。
+类别 ID 严格沿用项目 `dataset.CLASSES` / `dataset.label2cat` 映射；该 BDD 类别表为零起始类别索引（bus=0 ... truck=6），不人为插入 background 类。mAP 直接调用 `detection.data.evaluations.voc_eval.eval_detection_voc`，参数固定为 IoU=0.50、`use_07_metric=False`，并传入 dataset 提供的 difficult flags（仅当所有图像均提供该字段时）。不重写或替换项目 VOC AP。
 
 对象级 TP/FP/FN 使用本工具单独定义的确定性匹配，故它是错误归因统计口径，不替代 VOC AP 内部逐类别排序匹配。对象级统计包含数据集返回的全部 GT（包括 difficult，如存在），并单独报告 difficult 数量；VOC AP 仍按原 evaluator 的 difficult 忽略规则计算。两者用途不同，报告会明确区分。Full evaluation 模式还会把重新计算的 overall/per-class AP 与原 evaluator 的 VOC 文本结果逐项对账（允许四位小数舍入误差 0.000051）。
 
