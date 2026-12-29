@@ -25,6 +25,8 @@ from u3_a1_d1_sampling import detector_pass, changes
 from u3_a1_frequency_diagnostics import require, finite
 
 ROOT = './debug/city_2_foggy/U3_A2_V2_D0_EffectivenessAudit'
+D1_MANIFEST = ('./debug/city_2_foggy/U3_A1_D1_LateFrequencyCausalDiagnostic/'
+               'pilot02/sample_manifest.json')
 FACTORS = (0, 1, 10, 30, 100, 300, -30, -100)
 STAGES = {'smoke': 2, 'full': 32}
 
@@ -477,9 +479,21 @@ def setup(args):
     require(train_ids and len(train_ids) == len(set(train_ids))
             and not set(train_ids).intersection(holdout_ids),
             'Invalid source train/holdout split')
-    selected = random.Random(0).sample(sorted(train_ids), 32)
+    d1_manifest = read_json(D1_MANIFEST)
+    d1_ids = list(map(str, d1_manifest.get('ids', [])))
+    require(len(d1_ids) == 8 and len(d1_ids) == len(set(d1_ids)),
+            'D1 manifest must contain exactly eight unique fixed source IDs')
+    require(set(d1_ids).issubset(set(train_ids)),
+            'D1 fixed IDs are not all in the A0 source training split')
+    require(set(d1_ids).issubset(set(manifest['train_ids'])),
+            'D1 fixed IDs are not all in the approved source train manifest')
+    extra_pool = sorted(set(train_ids) - set(d1_ids))
+    require(len(extra_pool) >= 24,
+            'Insufficient source training IDs beyond the fixed D1 cohort')
+    extra_ids = random.Random(0).sample(extra_pool, 24)
+    selected = d1_ids + extra_ids
     require(len(selected) == len(set(selected)) == 32,
-            'Invalid deterministic source cohort')
+            'Invalid D1-anchored deterministic 32-image source cohort')
 
     loader = build_data_loaders(
         [a0.SOURCE], cfg.INPUT.TRANSFORMS_TEST, is_train=False,
@@ -508,13 +522,20 @@ def run(args, root):
         config_sha256=config_hash, initial_sha256=initial_digest,
         initial_teacher_sha256=lineage['initial_teacher_sha256'],
         backend=backend, seed=0, cohort_seed=0, selected_ids=selected[:STAGES[args.stage]],
+        d1_manifest_path=D1_MANIFEST,
+        d1_manifest_sha256=a0.sha_file(D1_MANIFEST),
+        d1_fixed_ids=d1_ids,
+        additional_source_ids=extra_ids,
         source_manifest_sha256=a0.sha_file(os.path.join(a0.OUTPUT, 'source_manifest.json')),
         diagnostic_protocol='checkpoint audit + native modulation + paired propagation + Step5/6 gradient decomposition + Joint paired loss sweep',
         git_sha=subprocess.check_output(['git', 'rev-parse', 'HEAD']).decode('ascii').strip())
     write_json(os.path.join(root, 'provenance.json'), provenance)
     write_json(os.path.join(root, 'sample_manifest.json'),
                dict(seed=0, source=a0.SOURCE, selected=selected[:STAGES[args.stage]],
-                    fixed_sampling_ids=selected[:min(8, STAGES[args.stage])]))
+                    d1_fixed_ids=d1_ids,
+                    additional_source_ids=extra_ids,
+                    fixed_sampling_ids=d1_ids,
+                    fixed_sampling_protocol='D1 pilot02 first eight IDs in recorded order'))
 
     checkpoint_records = {}
     modulation_rows = []
