@@ -140,6 +140,19 @@ def capture_tree(value):
     return None
 
 
+
+def tree_equal(first, second):
+    if torch.is_tensor(first) and torch.is_tensor(second):
+        return torch.equal(first, second)
+    if isinstance(first, (tuple, list)) and isinstance(second, type(first)):
+        return len(first) == len(second) and all(
+            tree_equal(left, right) for left, right in zip(first, second))
+    if isinstance(first, dict) and isinstance(second, dict):
+        return set(first) == set(second) and all(
+            tree_equal(first[key], second[key]) for key in first)
+    return first == second
+
+
 def flatten_tree(value, prefix=''):
     result = {}
     if torch.is_tensor(value):
@@ -547,24 +560,27 @@ def run(args, root):
                     sampling_reference=baseline_sampling)
                 propagation = compare_propagation(
                     baseline_events, active_events, meta, images.shape[-2:])
+                fixed_sampling = dict(
+                    rpn_match_equal=torch.equal(
+                        baseline_sampling['rpn_match'], active_sampling['rpn_match']),
+                    rpn_labels_equal=torch.equal(
+                        baseline_sampling['rpn_labels'], active_sampling['rpn_labels']),
+                    rpn_samples_equal=tree_equal(
+                        baseline_sampling['rpn_samples'], active_sampling['rpn_samples']),
+                    roi_match_equal=torch.equal(
+                        baseline_sampling['roi_match'], active_sampling['roi_match']),
+                    roi_labels_equal=torch.equal(
+                        baseline_sampling['roi_labels'], active_sampling['roi_labels']),
+                    roi_samples_equal=tree_equal(
+                        baseline_sampling['roi_samples'], active_sampling['roi_samples']))
+                require(all(fixed_sampling.values()),
+                        'Feature propagation fixed-sampling replay mismatch')
                 propagation_rows.append(dict(
                     id=selected[index], arm=arm, tensors=propagation,
                     baseline_losses=baseline_losses, modulated_losses=active_losses,
                     loss_delta=dict((key, active_losses[key] - baseline_losses[key])
                                     for key in baseline_losses),
-                    fixed_sampling=dict(
-                        rpn_match_equal=torch.equal(
-                            baseline_sampling['rpn_match'], active_sampling['rpn_match']),
-                        rpn_labels_equal=torch.equal(
-                            baseline_sampling['rpn_labels'], active_sampling['rpn_labels']),
-                        rpn_samples_equal=all(torch.equal(x, y) for x, y in zip(
-                            baseline_sampling['rpn_samples'], active_sampling['rpn_samples'])),
-                        roi_match_equal=torch.equal(
-                            baseline_sampling['roi_match'], active_sampling['roi_match']),
-                        roi_labels_equal=torch.equal(
-                            baseline_sampling['roi_labels'], active_sampling['roi_labels']),
-                        roi_samples_equal=all(torch.equal(x, y) for x, y in zip(
-                            baseline_sampling['roi_samples'], active_sampling['roi_samples'])))))
+                    fixed_sampling=fixed_sampling))
                 for step_index, item in enumerate(observations):
                     modulation_rows.append(dict(
                         id=selected[index], arm=arm, step=step_index + 5,
