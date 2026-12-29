@@ -246,6 +246,29 @@ def sha256_file(path):
     return digest.hexdigest()
 
 
+def d1_anchored_cohort(train_ids, d1_ids, total=32, seed=0):
+    """Keep approved D1 IDs first, then add deterministic source-train IDs."""
+    train_ids = list(map(str, train_ids))
+    d1_ids = list(map(str, d1_ids))
+    require(total >= len(d1_ids) and len(d1_ids) > 0,
+            'Invalid D1-anchored cohort size')
+    require(len(train_ids) == len(set(train_ids)),
+            'Source training IDs are not unique')
+    require(len(d1_ids) == len(set(d1_ids)),
+            'D1 fixed IDs are not unique')
+    require(set(d1_ids).issubset(set(train_ids)),
+            'D1 fixed IDs are outside the source training split')
+    pool = sorted(set(train_ids) - set(d1_ids))
+    extra_count = total - len(d1_ids)
+    require(len(pool) >= extra_count,
+            'Insufficient source IDs for requested D1-anchored cohort')
+    extra = random.Random(seed).sample(pool, extra_count)
+    selected = d1_ids + extra
+    require(len(selected) == total and len(selected) == len(set(selected)),
+            'Invalid D1-anchored cohort')
+    return selected, extra
+
+
 def checkpoint_progress(state):
     require(isinstance(state, dict), 'Checkpoint must be a dictionary')
     for key in ('global_step', 'consumed_iterations', 'model', 'protocol'):
