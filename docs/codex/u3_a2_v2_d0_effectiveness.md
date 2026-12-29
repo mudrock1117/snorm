@@ -107,12 +107,18 @@ Implemented in the current runner:
   checkpoints; records checkpoint hashes, progress fields, gate coefficients,
   and frozen-teacher checksums.
 - Uses a deterministic 32-image `bdd_daytime_clear_train` cohort for the
-  four-arm Step5/Step6 modulation audit (two images in Smoke).
+  four-arm Step5/Step6 modulation and propagation audit (two images in Smoke).
+  The first eight IDs are taken in recorded order from the completed D1
+  `pilot02/sample_manifest.json`; 24 additional IDs are sampled
+  deterministically from the A0 source training split. Both groups and their
+  source are recorded in the run manifest.
 - Records the native gate limit, logits, tanh response, delta, high/low
   residual RMS and Joint cancellation metrics at the two late AHDR steps.
-- Runs the eight requested Joint multipliers on the first eight fixed-gradient
-  cohort images, recording native and fixed-sampling detection losses, paired
+- Runs the eight requested Joint multipliers on the exact eight D1 fixed
+  samples, recording native and fixed-sampling detection losses, paired
   deltas, proposal/matcher/sampler changes, and k=0/k=1 forward parity.
+  Every multiplier verifies exact replay of RPN/ROI matches, labels, sampled
+  indices and ROI training inputs.
 - Loads one detector at a time to avoid holding four copies on the single
   visible GPU. Model parameters remain frozen and checkpoint files are read-only.
 
@@ -152,8 +158,6 @@ Implemented in the second development increment:
 Still not implemented; these remain explicit blockers and must not be treated
 as engineering PASS:
 
-- Full 32-image Joint multiplier sweep (the current sweep remains eight
-  fixed-sampling images).
 - Complete formal D0 acceptance, including the full expected metric manifest,
   all parity/replay checks and required output-file assertions.
 - Runtime validation of the newly added hooks and independent-gradient path
@@ -176,7 +180,7 @@ python diagnose_u3_a2_v2_effectiveness.py \
   --initial-sha256 <A0_INITIAL_SHA256>
 ```
 
-Full (32-image four-arm modulation and propagation cohort; eight-image gradient cohort per arm and eight-image paired Joint sweep):
+Full (32-image four-arm modulation and propagation cohort: D1's fixed eight plus 24 deterministic source-train images; eight-image gradient cohort per arm and eight-image paired Joint sweep):
 
 ```bash
 python diagnose_u3_a2_v2_effectiveness.py \
