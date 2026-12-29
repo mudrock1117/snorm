@@ -78,6 +78,25 @@ class CoreTests(unittest.TestCase):
         self.assertFalse(torch.any(mask[:, :, 2:, :]))
         self.assertFalse(torch.any(mask[:, :, :, 6:]))
 
+    def test_d1_anchored_cohort_preserves_fixed_order_and_is_deterministic(self):
+        d1 = ['d1-a', 'd1-b']
+        train = d1 + ['extra-{}'.format(i) for i in range(20)]
+        first, extra = core.d1_anchored_cohort(train, d1, total=8, seed=9)
+        second, extra_again = core.d1_anchored_cohort(
+            list(reversed(train)), d1, total=8, seed=9)
+        self.assertEqual(first[:2], d1)
+        self.assertEqual(first, second)
+        self.assertEqual(extra, extra_again)
+        self.assertEqual(len(first), len(set(first)))
+
+    def test_d1_anchored_cohort_rejects_invalid_membership_and_duplicates(self):
+        with self.assertRaises(RuntimeError):
+            core.d1_anchored_cohort(['a', 'b'], ['missing'], total=1)
+        with self.assertRaises(RuntimeError):
+            core.d1_anchored_cohort(['a', 'a', 'b'], ['a'], total=2)
+        with self.assertRaises(RuntimeError):
+            core.d1_anchored_cohort(['a', 'b'], ['a'], total=3)
+
     def test_tree_equal_compares_nested_sampler_structures(self):
         first = ([torch.tensor([True, False])],
                  [torch.tensor([False, True])])
