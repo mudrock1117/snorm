@@ -122,8 +122,11 @@ def loss_numbers(terms):
 
 
 def valid_mask(feature, meta, padded_shape):
-    height, width = map(int, meta['img_shape'][:2])
+    # Dataset metadata stores img_shape as (width, height); tensors are (H, W).
+    width, height = map(int, meta['img_shape'][:2])
     padded_h, padded_w = map(int, padded_shape)
+    require(0 < height <= padded_h and 0 < width <= padded_w,
+            'Invalid resized/padded image geometry')
     h, w = feature.shape[-2:]
     valid_h = int(math.ceil(float(height) * h / padded_h))
     valid_w = int(math.ceil(float(width) * w / padded_w))
