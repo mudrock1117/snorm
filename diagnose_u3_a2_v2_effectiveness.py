@@ -175,8 +175,10 @@ def propagation_hooks(teacher):
         ('ahdr.cross_attn.scale3', renderer.cross_attn[2]),
         ('ahdr.decoder', renderer.decoder),
     ]
+    for index in range(4):
+        name = 'backbone_{}'.format(index)
+        modules.append(('backbone_fpn.' + name, getattr(teacher, name)))
     for prefix, root in (
-            ('backbone_fpn', teacher.back_norm_w_snorm),
             ('rpn', teacher.rpn_norm),
             ('roi', teacher.box_head_norm)):
         if isinstance(root, torch.nn.Module):
@@ -190,6 +192,16 @@ def propagation_hooks(teacher):
     pending = {}
     seen = set()
     with ExitStack() as stack:
+        original_backbone = teacher.back_norm_w_snorm
+
+        def capture_backbone(value):
+            output = original_backbone(value)
+            events.setdefault('backbone_fpn', []).append(dict(
+                call=0, inputs=capture_tree((value,)), outputs=capture_tree(output)))
+            return output
+
+        stack.enter_context(core.temporary_patch(
+            teacher, 'back_norm_w_snorm', capture_backbone))
         for name, module in modules:
             if id(module) in seen or not isinstance(module, torch.nn.Module):
                 continue
