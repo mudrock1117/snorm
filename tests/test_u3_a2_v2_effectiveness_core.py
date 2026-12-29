@@ -259,5 +259,111 @@ class CoreTests(unittest.TestCase):
         self.assertAlmostEqual(result['mean'], float(value.mean().cpu()))
 
 
+    def assert_nested_equal(self, left, right):
+        if torch.is_tensor(left):
+            self.assertTrue(torch.is_tensor(right))
+            self.assertEqual(left.device, right.device)
+            self.assertTrue(torch.equal(left, right))
+        elif isinstance(left, dict):
+            self.assertEqual(set(left), set(right))
+            for key in left:
+                self.assert_nested_equal(left[key], right[key])
+        elif isinstance(left, (list, tuple)):
+            self.assertEqual(type(left), type(right))
+            self.assertEqual(len(left), len(right))
+            for first, second in zip(left, right):
+                self.assert_nested_equal(first, second)
+        else:
+            self.assertEqual(left, right)
+
+    def test_metadata_baseline_prob_sc_write_isolated_from_active(self):
+        original = [{'img_info': {'id': 'sample-01'}, 'nested': {'flags': [1, 2]}}]
+        source = core.clone_metadata(original)
+        baseline = core.clone_metadata(source)
+        active = core.clone_metadata(source)
+        baseline[0]['prob_sc'] = torch.tensor([0.2, 0.8])
+        self.assertIn('prob_sc', baseline[0])
+        self.assertNotIn('prob_sc', active[0])
+        self.assert_nested_equal(active, source)
+        self.assert_nested_equal(original, source)
+
+    def test_metadata_baseline_and_active_start_with_identical_contents(self):
+        original = [{
+            'img_info': {'id': 'sample-02', 'shape': (32, 48)},
+            'img_norm': {'mean': [0.5, 0.5, 0.5]},
+            'nested': [{'tensor': torch.arange(6).reshape(2, 3)}]
+        }]
+        source = core.clone_metadata(original)
+        baseline = core.clone_metadata(source)
+        active = core.clone_metadata(source)
+        self.assert_nested_equal(baseline, active)
+        self.assertIsNot(baseline, active)
+        self.assertIsNot(baseline[0]['nested'], active[0]['nested'])
+        self.assertIsNot(baseline[0]['nested'][0]['tensor'],
+                         active[0]['nested'][0]['tensor'])
+        self.assertNotEqual(baseline[0]['nested'][0]['tensor'].data_ptr(),
+                            active[0]['nested'][0]['tensor'].data_ptr())
+
+    def test_metadata_nested_dicts_lists_and_tensors_do_not_cross_contaminate(self):
+        source = [{
+            'nested': {
+                'items': [{'scores': torch.tensor([1.0, 2.0])}],
+                'labels': ['a', 'b']
+            }
+        }]
+        baseline = core.clone_metadata(source)
+        active = core.clone_metadata(source)
+        baseline[0]['nested']['items'][0]['scores'][0] = 99.0
+        baseline[0]['nested']['labels'].append('baseline-only')
+        baseline[0]['nested']['items'].append({'new': True})
+        self.assertTrue(torch.equal(
+            active[0]['nested']['items'][0]['scores'], torch.tensor([1.0, 2.0])))
+        self.assertEqual(active[0]['nested']['labels'], ['a', 'b'])
+        self.assertEqual(len(active[0]['nested']['items']), 1)
+
+    def test_original_batch_metadata_unchanged_after_both_pass_copies_mutate(self):
+        original = [{
+            'img_info': {'id': 'sample-03'},
+            'nested': {'values': [1, {'tensor': torch.tensor([3.0, 4.0])}]}
+        }]
+        before = core.clone_metadata(original)
+        source = core.clone_metadata(original)
+        baseline = core.clone_metadata(source)
+        active = core.clone_metadata(source)
+        baseline[0]['prob_sc'] = torch.tensor([0.4])
+        active[0]['nested']['values'][1]['tensor'].add_(10)
+        active[0]['nested']['values'].append('active-only')
+        self.assert_nested_equal(original, before)
+
+    def test_metadata_cloning_does_not_change_fixed_sampling_reference_or_rng(self):
+        metadata = [{'nested': [{'value': torch.tensor([1.0, 2.0])}]}]
+        sampling_reference = {
+            'rpn_match': torch.tensor([1, 0, 1]),
+            'roi_samples': {'labels': [2, 3], 'indices': torch.tensor([4, 5])}
+        }
+        reference_before = core.clone_metadata(sampling_reference)
+        torch.manual_seed(778)
+        rng_before = torch.get_rng_state().clone()
+        source = core.clone_metadata(metadata)
+        baseline = core.clone_metadata(source)
+        active = core.clone_metadata(source)
+        baseline[0]['prob_sc'] = torch.tensor([0.1])
+        active[0]['nested'][0]['value'].zero_()
+        self.assert_nested_equal(sampling_reference, reference_before)
+        self.assertTrue(torch.equal(rng_before, torch.get_rng_state()))
+        self.assertIsNotNone(sampling_reference['rpn_match'])
+        self.assertEqual(sampling_reference['roi_samples']['labels'], [2, 3])
+
+    def test_metadata_tensor_clone_preserves_device_and_dtype(self):
+        value = torch.arange(4, dtype=torch.float64)
+        if torch.cuda.is_available():
+            value = value.cuda()
+        clone = core.clone_metadata({'tensor': value})['tensor']
+        self.assertEqual(clone.device, value.device)
+        self.assertEqual(clone.dtype, value.dtype)
+        self.assertTrue(torch.equal(clone, value))
+        self.assertNotEqual(clone.data_ptr(), value.data_ptr())
+
+
 if __name__ == '__main__':
     unittest.main()

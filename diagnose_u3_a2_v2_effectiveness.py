@@ -559,13 +559,20 @@ def run(args, root):
                 targets = [target.to('cuda:0') for target in targets]
                 teacher = model.teacher
                 stage[0] = 'feature propagation ' + arm + ' ' + selected[index]
+                # Preserve the untouched batch metadata as the common source.
+                # ROI/RPN may mutate img_meta in-place, so each paired pass receives
+                # a deep, storage-independent copy made before either pass starts.
+                baseline_metas = core.clone_metadata(metas)
+                active_metas = core.clone_metadata(metas)
+                baseline_meta = baseline_metas[0]
+                active_meta = active_metas[0]
                 paired_rng = rng_state()
                 restore_rng(paired_rng)
                 baseline_events, baseline_losses, _, baseline_sampling = propagation_pass(
-                    teacher, images, metas, targets, 0, meta)
+                    teacher, images, baseline_metas, targets, 0, baseline_meta)
                 restore_rng(paired_rng)
                 active_events, active_losses, observations, active_sampling = propagation_pass(
-                    teacher, images, metas, targets, None, meta,
+                    teacher, images, active_metas, targets, None, active_meta,
                     sampling_reference=baseline_sampling)
                 propagation = compare_propagation(
                     baseline_events, active_events, meta, images.shape[-2:])

@@ -4,6 +4,7 @@ This module is deliberately independent of model construction and dataset access
 It is safe to import in CPU tests and does not mutate checkpoints or model state.
 Python 3.6 / PyTorch 1.9 compatible.
 """
+import copy
 import hashlib
 import math
 import os
@@ -85,6 +86,28 @@ def tensor_stats(value, mask=None, label='tensor'):
                                  else 'deterministic_evenly_spaced_sample'),
                 quantile_sample_count=int(sample.numel()),
                 quantile_population_count=int(flat.numel()))
+
+
+def clone_metadata(value):
+    """Recursively clone batch metadata without sharing mutable state or tensor storage.
+
+    Tensor clones stay on their original device and retain dtype/layout. This
+    helper deliberately touches metadata only; images, targets, RNG state and
+    detector sampling references are not inputs and cannot be changed here.
+    """
+    if torch.is_tensor(value):
+        return value.clone()
+    if isinstance(value, dict):
+        return dict((copy.deepcopy(key), clone_metadata(item))
+                    for key, item in value.items())
+    if isinstance(value, list):
+        return [clone_metadata(item) for item in value]
+    if isinstance(value, tuple):
+        return tuple(clone_metadata(item) for item in value)
+    if isinstance(value, set):
+        return set(clone_metadata(item) for item in value)
+    return copy.deepcopy(value)
+
 
 def tensor_moments(value, mask=None, label='tensor'):
     """Finite mean/RMS summary for large propagation activations (no quantile sort)."""
