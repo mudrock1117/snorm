@@ -125,10 +125,11 @@ Implemented in the second development increment:
   `back_norm_w_snorm` boundary, RPN internals and ROI internals. The current
   detector passes a single backbone feature tensor to RPN; no separate FPN
   module is exposed in this path, so the report does not invent an FPN stage.
-- Per-tensor baseline/modulated RMS, delta RMS and relative delta RMS are
-  recorded for floating activations; discrete tensors record exact equality
-  and changed-element counts. AHDR call indices are mapped back to temporal
-  steps and x0/x1 branches.
+- Shape-matched floating activations record baseline/modulated RMS, delta RMS
+  and relative delta RMS; discrete tensors record exact equality and changed-
+  element counts. When RPN proposal or ROI sample counts change, the report
+  records both shapes and RMS summaries without inventing elementwise
+  correspondence. AHDR call indices map back to temporal steps and x0/x1 branches.
 - Independent Step5 and Step6 coefficient tensors are passed through the
   actual late-render recomputation boundary. Each A0 detection loss and total
   loss is differentiated with respect to Step5, Step6 and a shared coefficient
