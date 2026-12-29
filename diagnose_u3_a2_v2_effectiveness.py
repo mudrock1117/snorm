@@ -593,7 +593,8 @@ def run(args, root):
         torch.cuda.empty_cache()
         summary = dict(
             stage=args.stage, samples=len(selected[:STAGES[args.stage]]),
-            modulation_rows=len(modulation_rows), propagation_rows=len(propagation_rows),\n            gradient_rows=len(gradient_rows), scale_rows=len(scale_rows),
+            modulation_rows=len(modulation_rows), propagation_rows=len(propagation_rows),
+            gradient_rows=len(gradient_rows), scale_rows=len(scale_rows),
             arms=list(v2.MODES), multipliers=list(FACTORS),
             scientific_support='UNASSESSED',
             engineering_status='PARTIAL_NOT_ACCEPTED',
