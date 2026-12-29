@@ -116,21 +116,41 @@ Implemented in the current runner:
 - Loads one detector at a time to avoid holding four copies on the single
   visible GPU. Model parameters remain frozen and checkpoint files are read-only.
 
-Not yet implemented; these are explicit blockers and must not be treated as
-engineering PASS:
+Implemented in the second development increment:
 
-- Feature propagation hooks and attenuation summaries from Scale1 through
-  Step5/Step6, Backbone/FPN, RPN and fixed-proposal ROI outputs.
-- Independent Step5/Step6 coefficient-gradient decomposition and its
-  connected-zero/disconnected/non-finite classification.
-- Full formal D0 acceptance, including the complete expected metric manifest,
-  parity/replay checks and all required output-file assertions.
+- Paired feature propagation capture for each arm and source image. The
+  baseline uses multiplier k=0 and the intervention uses the checkpoint's
+  native gate. Hooks record AHDR encoder/local-attention/cross-attention/
+  decoder invocations, the four backbone stages plus the
+  `back_norm_w_snorm` boundary, RPN internals and ROI internals.
+- Per-tensor baseline/modulated RMS, delta RMS and relative delta RMS are
+  recorded for floating activations; discrete tensors record exact equality
+  and changed-element counts. AHDR call indices are mapped back to temporal
+  steps and x0/x1 branches.
+- Independent Step5 and Step6 coefficient tensors are passed through the
+  actual late-render recomputation boundary. Each A0 detection loss and total
+  loss is differentiated with respect to Step5, Step6 and a shared coefficient
+  forward. Results distinguish `connected_nonzero`, `connected_zero`,
+  `disconnected` and `nonfinite`, and report additivity, cosine and
+  cancellation when defined.
+- Gradient audits run on the first eight deterministic images per arm;
+  propagation capture runs on the complete selected stage cohort.
 
-The runner therefore writes `engineering_status=PARTIAL_NOT_ACCEPTED`,
-`engineering_pass.json` with `NOT_ACCEPTED`, and
-`scientific_support=UNASSESSED`. Do not describe this implementation as D0
-complete, do not use its output to choose a V3 design, and do not synchronize
-it to Gitee or a server before review.
+Still not implemented; these remain explicit blockers and must not be treated
+as engineering PASS:
+
+- Full 32-image Joint multiplier sweep (the current sweep remains eight
+  fixed-sampling images).
+- Complete formal D0 acceptance, including the full expected metric manifest,
+  all parity/replay checks and required output-file assertions.
+- Runtime validation of the newly added hooks and independent-gradient path
+  in the repository's Python 3.6 / PyTorch 1.9.1 / CUDA environment.
+
+The runner therefore continues to write
+`engineering_status=PARTIAL_NOT_ACCEPTED`, `engineering_pass.json` with
+`NOT_ACCEPTED`, and `scientific_support=UNASSESSED`. Do not describe this
+implementation as D0 complete, do not use its output to choose a V3 design,
+and do not synchronize it to Gitee or a server before review.
 
 ### Current runner commands
 
