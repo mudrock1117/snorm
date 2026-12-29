@@ -132,8 +132,10 @@ Implemented in the second development increment:
   and relative delta RMS; discrete tensors record exact equality and changed-
   element counts. When native RPN proposal counts change, the report records
   both shapes and RMS summaries without inventing elementwise correspondence.
-  ROI sampling is replayed from the baseline. AHDR call indices map back to
-  temporal steps and x0/x1 branches.
+  ROI sampling is replayed from the baseline. Image-padding masks are
+  applied only to image-grid activations; ROI pooled/cropped tensors are
+  summarized without that mask because their spatial axes are proposal-local.
+  AHDR call indices map back to temporal steps and x0/x1 branches.
 - Independent Step5 and Step6 coefficient tensors are passed through the
   actual late-render recomputation boundary. Each A0 detection loss and total
   loss is differentiated with respect to Step5, Step6 and a shared coefficient
