@@ -481,19 +481,12 @@ def setup(args):
             'Invalid source train/holdout split')
     d1_manifest = read_json(D1_MANIFEST)
     d1_ids = list(map(str, d1_manifest.get('ids', [])))
-    require(len(d1_ids) == 8 and len(d1_ids) == len(set(d1_ids)),
-            'D1 manifest must contain exactly eight unique fixed source IDs')
-    require(set(d1_ids).issubset(set(train_ids)),
-            'D1 fixed IDs are not all in the A0 source training split')
+    require(len(d1_ids) == 8,
+            'D1 manifest must contain exactly eight fixed source IDs')
     require(set(d1_ids).issubset(set(manifest['train_ids'])),
             'D1 fixed IDs are not all in the approved source train manifest')
-    extra_pool = sorted(set(train_ids) - set(d1_ids))
-    require(len(extra_pool) >= 24,
-            'Insufficient source training IDs beyond the fixed D1 cohort')
-    extra_ids = random.Random(0).sample(extra_pool, 24)
-    selected = d1_ids + extra_ids
-    require(len(selected) == len(set(selected)) == 32,
-            'Invalid D1-anchored deterministic 32-image source cohort')
+    selected, extra_ids = core.d1_anchored_cohort(
+        train_ids, d1_ids, total=32, seed=0)
 
     loader = build_data_loaders(
         [a0.SOURCE], cfg.INPUT.TRANSFORMS_TEST, is_train=False,
