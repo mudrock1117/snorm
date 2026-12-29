@@ -1,8 +1,10 @@
 """CPU tests for U3-A2-V2-D0 numerical and safety primitives."""
 import os
+import random
 import tempfile
 import unittest
 
+import numpy as np
 import torch
 
 import u3_a2_v2_effectiveness_core as core
@@ -278,14 +280,14 @@ class CoreTests(unittest.TestCase):
 
     def test_metadata_baseline_prob_sc_write_isolated_from_active(self):
         original = [{'img_info': {'id': 'sample-01'}, 'nested': {'flags': [1, 2]}}]
-        source = core.clone_metadata(original)
-        baseline = core.clone_metadata(source)
-        active = core.clone_metadata(source)
+        before = core.clone_metadata(original)
+        baseline = core.clone_metadata(original)
+        active = core.clone_metadata(original)
         baseline[0]['prob_sc'] = torch.tensor([0.2, 0.8])
         self.assertIn('prob_sc', baseline[0])
         self.assertNotIn('prob_sc', active[0])
-        self.assert_nested_equal(active, source)
-        self.assert_nested_equal(original, source)
+        self.assert_nested_equal(active, before)
+        self.assert_nested_equal(original, before)
 
     def test_metadata_baseline_and_active_start_with_identical_contents(self):
         original = [{
@@ -293,9 +295,8 @@ class CoreTests(unittest.TestCase):
             'img_norm': {'mean': [0.5, 0.5, 0.5]},
             'nested': [{'tensor': torch.arange(6).reshape(2, 3)}]
         }]
-        source = core.clone_metadata(original)
-        baseline = core.clone_metadata(source)
-        active = core.clone_metadata(source)
+        baseline = core.clone_metadata(original)
+        active = core.clone_metadata(original)
         self.assert_nested_equal(baseline, active)
         self.assertIsNot(baseline, active)
         self.assertIsNot(baseline[0]['nested'], active[0]['nested'])
@@ -327,9 +328,8 @@ class CoreTests(unittest.TestCase):
             'nested': {'values': [1, {'tensor': torch.tensor([3.0, 4.0])}]}
         }]
         before = core.clone_metadata(original)
-        source = core.clone_metadata(original)
-        baseline = core.clone_metadata(source)
-        active = core.clone_metadata(source)
+        baseline = core.clone_metadata(original)
+        active = core.clone_metadata(original)
         baseline[0]['prob_sc'] = torch.tensor([0.4])
         active[0]['nested']['values'][1]['tensor'].add_(10)
         active[0]['nested']['values'].append('active-only')
@@ -342,15 +342,30 @@ class CoreTests(unittest.TestCase):
             'roi_samples': {'labels': [2, 3], 'indices': torch.tensor([4, 5])}
         }
         reference_before = core.clone_metadata(sampling_reference)
+        random.seed(778)
+        np.random.seed(778)
         torch.manual_seed(778)
-        rng_before = torch.get_rng_state().clone()
-        source = core.clone_metadata(metadata)
-        baseline = core.clone_metadata(source)
-        active = core.clone_metadata(source)
+        python_rng_before = random.getstate()
+        numpy_rng_before = np.random.get_state()
+        torch_rng_before = torch.get_rng_state().clone()
+        cuda_rng_before = (torch.cuda.get_rng_state_all()
+                           if torch.cuda.is_initialized() else None)
+        baseline = core.clone_metadata(metadata)
+        active = core.clone_metadata(metadata)
         baseline[0]['prob_sc'] = torch.tensor([0.1])
         active[0]['nested'][0]['value'].zero_()
         self.assert_nested_equal(sampling_reference, reference_before)
-        self.assertTrue(torch.equal(rng_before, torch.get_rng_state()))
+        self.assertEqual(python_rng_before, random.getstate())
+        numpy_rng_after = np.random.get_state()
+        self.assertEqual(numpy_rng_before[0], numpy_rng_after[0])
+        self.assertTrue(np.array_equal(numpy_rng_before[1], numpy_rng_after[1]))
+        self.assertEqual(numpy_rng_before[2:], numpy_rng_after[2:])
+        self.assertTrue(torch.equal(torch_rng_before, torch.get_rng_state()))
+        if cuda_rng_before is not None:
+            cuda_rng_after = torch.cuda.get_rng_state_all()
+            self.assertEqual(len(cuda_rng_before), len(cuda_rng_after))
+            self.assertTrue(all(torch.equal(a, b)
+                                for a, b in zip(cuda_rng_before, cuda_rng_after)))
         self.assertIsNotNone(sampling_reference['rpn_match'])
         self.assertEqual(sampling_reference['roi_samples']['labels'], [2, 3])
 
