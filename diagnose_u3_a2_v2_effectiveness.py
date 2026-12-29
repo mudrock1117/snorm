@@ -177,7 +177,7 @@ def propagation_hooks(teacher):
     ]
     for index in range(4):
         name = 'backbone_{}'.format(index)
-        modules.append(('backbone_fpn.' + name, getattr(teacher, name)))
+        modules.append(('backbone.' + name, getattr(teacher, name)))
     for prefix, root in (
             ('rpn', teacher.rpn_norm),
             ('roi', teacher.box_head_norm)):
@@ -196,7 +196,7 @@ def propagation_hooks(teacher):
 
         def capture_backbone(value):
             output = original_backbone(value)
-            events.setdefault('backbone_fpn', []).append(dict(
+            events.setdefault('backbone', []).append(dict(
                 call=0, inputs=capture_tree((value,)), outputs=capture_tree(output)))
             return output
 
@@ -284,7 +284,7 @@ def propagation_pass(teacher, images, metas, targets, multiplier, meta):
             'Propagation pass did not observe both late modulation steps')
     for required in ('ahdr.encoder', 'ahdr.local_attn.scale1',
                      'ahdr.cross_attn.scale1', 'ahdr.decoder',
-                     'backbone_fpn', 'rpn', 'roi'):
+                     'backbone', 'rpn', 'roi'):
         require(required in events and events[required],
                 'Missing feature propagation boundary: ' + required)
     require(len(events['ahdr.encoder']) == 12
@@ -466,7 +466,7 @@ def run(args, root):
         initial_teacher_sha256=lineage['initial_teacher_sha256'],
         backend=backend, seed=0, cohort_seed=0, selected_ids=selected[:STAGES[args.stage]],
         source_manifest_sha256=a0.sha_file(os.path.join(a0.OUTPUT, 'source_manifest.json')),
-        diagnostic_protocol='checkpoint audit + Step5/6 modulation + Joint paired loss sweep',
+        diagnostic_protocol='checkpoint audit + native modulation + paired propagation + Step5/6 gradient decomposition + Joint paired loss sweep',
         git_sha=subprocess.check_output(['git', 'rev-parse', 'HEAD']).decode('ascii').strip())
     write_json(os.path.join(root, 'provenance.json'), provenance)
     write_json(os.path.join(root, 'sample_manifest.json'),
@@ -539,6 +539,13 @@ def run(args, root):
             del model
             torch.cuda.empty_cache()
 
+        expected_images = len(selected[:STAGES[args.stage]])
+        require(len(propagation_rows) == expected_images * len(v2.MODES),
+                'Incomplete four-arm feature propagation cohort')
+        require(len(modulation_rows) == expected_images * len(v2.MODES) * 2,
+                'Incomplete Step5/Step6 modulation cohort')
+        require(len(gradient_rows) == min(8, expected_images) * len(v2.MODES),
+                'Incomplete four-arm independent-gradient cohort')
         write_json(os.path.join(root, 'checkpoint_audit.json'), checkpoint_records)
         write_json(os.path.join(root, 'modulation_metrics.json'), modulation_rows)
         write_json(os.path.join(root, 'feature_propagation_metrics.json'), propagation_rows)
