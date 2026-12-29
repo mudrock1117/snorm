@@ -504,11 +504,11 @@ def setup(args):
         sampler=[lookup[value] for value in selected[:STAGES[args.stage]]],
         num_workers=0, collate_fn=loader.collate_fn,
         generator=torch.Generator().manual_seed(0))
-    return cfg, initial_state, lineage, config_hash, backend, manifest, selected, subset
+    return cfg, initial_state, lineage, config_hash, backend, manifest, selected, subset, d1_ids, extra_ids
 
 
 def run(args, root):
-    cfg, initial_state, lineage, config_hash, backend, manifest, selected, loader = setup(args)
+    cfg, initial_state, lineage, config_hash, backend, manifest, selected, loader, d1_ids, extra_ids = setup(args)
     initial_digest = args.initial_sha256
     provenance = dict(
         experiment='U3-A2-V2-D0', stage=args.stage, source=a0.SOURCE,
