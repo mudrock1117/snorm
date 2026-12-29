@@ -61,9 +61,12 @@ def scaled_blend(multiplier, observations):
         high = (f0 - f1) - low
         result = core.modulation(
             mode, legacy, high, low, w0, w1, coefficients,
-            multiplier=multiplier)
+            multiplier=1.0 if multiplier is None else multiplier)
+        native_output = original(legacy, f0, f1, w0, w1, coefficients, mode, blur, kernel)
+        require(torch.allclose(native_output, result['output'], atol=1e-6, rtol=1e-5),
+                'Diagnostic modulation does not match the V2 blend equation')
         observations.append(dict(
-            multiplier=float(multiplier),
+            multiplier=float(1.0 if multiplier is None else multiplier),
             legacy_rms=core.tensor_stats(legacy, label='legacy')['rms'],
             high_response=core.tensor_stats(high, label='high_difference')['rms'],
             low_response=core.tensor_stats(low, label='low_difference')['rms'],
@@ -74,7 +77,7 @@ def scaled_blend(multiplier, observations):
             residual=core.residual_metrics(
                 legacy, result['high_residual'], result['low_residual'],
                 result['combined_residual'])))
-        return result['output']
+        return native_output if multiplier is None else result['output']
 
     v2.blend = apply
     try:
@@ -90,8 +93,6 @@ def render(teacher, images, targets, multiplier, observations):
         return teacher.dist_prog(
             teacher.prev_norm(images), targets, stride=8, moe_mode=7)[0]
 
-    if multiplier is None:
-        return v2.late_render(teacher.proj_norm, run, box_blur)
     with scaled_blend(multiplier, observations):
         return v2.late_render(teacher.proj_norm, run, box_blur)
 
@@ -227,34 +228,31 @@ def run(args, root):
                     fixed_sampling_ids=selected[:min(8, STAGES[args.stage])]))
 
     checkpoint_records = {}
-    models = {}
-    for arm in v2.MODES:
-        model, record = load_arm(
-            cfg, arm, initial_state, lineage, config_hash, initial_digest)
-        checkpoint_records[arm] = record
-        models[arm] = model
-    write_json(os.path.join(root, 'checkpoint_audit.json'), checkpoint_records)
-
     modulation_rows = []
     scale_rows = []
-    stage = ['sample_setup']
+    stage = ['checkpoint_audit']
     try:
-        for index, batch in enumerate(loader):
-            images, metas, targets = batch[:3]
-            meta = metas[0]
-            require(str(meta['img_info']['id']) == selected[index]
-                    and len(targets) == len(metas) == 1
-                    and not meta.get('flip', False)
-                    and meta['img_norm']['to_01']
-                    and list(meta['img_norm']['mean']) == [.5] * 3
-                    and list(meta['img_norm']['std']) == [.5] * 3
-                    and images.dtype == torch.float32,
-                    'Unexpected source sample or transform')
-            images = images.to('cuda:0')
-            targets = [target.to('cuda:0') for target in targets]
-            for arm in v2.MODES:
+        # Load one detector at a time: retaining four frozen detector copies on
+        # the single visible GPU would needlessly multiply peak memory.
+        for arm in v2.MODES:
+            stage[0] = 'checkpoint audit ' + arm
+            model, record = load_arm(
+                cfg, arm, initial_state, lineage, config_hash, initial_digest)
+            checkpoint_records[arm] = record
+            for index, batch in enumerate(loader):
+                images, metas, targets = batch[:3]
+                meta = metas[0]
+                require(str(meta['img_info']['id']) == selected[index]
+                        and len(targets) == len(metas) == 1
+                        and not meta.get('flip', False)
+                        and meta['img_norm']['to_01']
+                        and list(meta['img_norm']['mean']) == [.5] * 3
+                        and list(meta['img_norm']['std']) == [.5] * 3
+                        and images.dtype == torch.float32,
+                        'Unexpected source sample or transform')
+                images = images.to('cuda:0')
+                targets = [target.to('cuda:0') for target in targets]
                 stage[0] = 'modulation ' + arm + ' ' + selected[index]
-                model = models[arm]
                 observations = []
                 with torch.no_grad():
                     p6 = render(model.teacher, images, targets, None, observations)
@@ -264,70 +262,100 @@ def run(args, root):
                     modulation_rows.append(dict(
                         id=selected[index], arm=arm, step=step_index + 5,
                         metrics=item))
-                del p6
-
-            if index < 8:
-                stage[0] = 'Joint multiplier sweep ' + selected[index]
-                model = models['joint']
-                teacher = model.teacher
-                rng = rng_state()
-                baseline_observations = []
-                with torch.no_grad():
-                    a0_p6 = teacher.dist_prog(
-                        teacher.prev_norm(images), targets, stride=8, moe_mode=7)[0]
-                    zero_observations = []
-                    zero_p6 = render(teacher, images, targets, 0, zero_observations)
-                require(torch.allclose(a0_p6, zero_p6, atol=1e-6, rtol=1e-5),
-                        'k=0 does not match A0 forward')
-                with torch.no_grad():
-                    restore_rng(rng)
-                    base_terms, reference = detector_pass(
-                        teacher, images, metas, targets, zero_p6)
-                    base_losses = loss_numbers(base_terms)
-                for multiplier in FACTORS:
-                    restore_rng(rng)
-                    observations = []
-                    with torch.no_grad():
-                        p6 = render(teacher, images, targets, multiplier, observations)
-                        native_terms, native_state = detector_pass(
-                            teacher, images, metas, targets, p6)
-                        native_losses = loss_numbers(native_terms)
-                        restore_rng(rng)
-                        fixed_terms, fixed_state = detector_pass(
-                            teacher, images, metas, targets, p6, reference)
-                        fixed_losses = loss_numbers(fixed_terms)
-                    if multiplier == 1:
-                        require(torch.allclose(p6, render(teacher, images, targets, None, []),
-                                               atol=1e-6, rtol=1e-5),
-                                'k=1 differs from native V2 forward')
-                    scale_rows.append(dict(
-                        id=selected[index], multiplier=multiplier,
-                        native=native_losses, fixed=fixed_losses,
-                        native_delta=dict((key, native_losses[key] - base_losses[key])
-                                          for key in base_losses),
-                        fixed_delta=dict((key, fixed_losses[key] - base_losses[key])
-                                         for key in base_losses),
-                        sampling_changes=changes(reference, native_state),
-                        fixed_sampling_replay=dict(
-                            rpn_match_equal=torch.equal(
-                                reference['rpn_match'], fixed_state['rpn_match']),
-                            roi_match_equal=torch.equal(
-                                reference['roi_match'], fixed_state['roi_match'])),
-                        modulation=observations))
-                    del p6, native_terms, fixed_terms
-                del a0_p6, zero_p6, base_terms
-            for arm in v2.MODES:
-                require(a0.checksum(models[arm].teacher,
-                                    evaluation.GATE_PREFIX) ==
+                require(a0.checksum(model.teacher, evaluation.GATE_PREFIX) ==
                         lineage['initial_teacher_sha256'],
                         'Frozen teacher changed during ' + arm)
-            if (index + 1) % 2 == 0:
-                write_json(os.path.join(root, 'modulation_metrics.json'), modulation_rows)
-                write_json(os.path.join(root, 'scale_sweep_metrics.json'), scale_rows)
-            del images, targets
+                del images, targets, p6
+                if (index + 1) % 2 == 0:
+                    write_json(os.path.join(root, 'modulation_metrics.json'), modulation_rows)
+            del model
+            torch.cuda.empty_cache()
 
+        write_json(os.path.join(root, 'checkpoint_audit.json'), checkpoint_records)
         write_json(os.path.join(root, 'modulation_metrics.json'), modulation_rows)
+
+        # Joint scale sweep reuses the first eight deterministic source IDs,
+        # matching the established D1 fixed-sampling cohort size.
+        stage[0] = 'load Joint for scale sweep'
+        model, joint_record = load_arm(
+            cfg, 'joint', initial_state, lineage, config_hash, initial_digest)
+        teacher = model.teacher
+        for index, batch in enumerate(loader):
+            if index >= min(8, STAGES[args.stage]):
+                break
+            images, metas, targets = batch[:3]
+            meta = metas[0]
+            require(str(meta['img_info']['id']) == selected[index]
+                    and len(targets) == len(metas) == 1
+                    and not meta.get('flip', False)
+                    and meta['img_norm']['to_01']
+                    and list(meta['img_norm']['mean']) == [.5] * 3
+                    and list(meta['img_norm']['std']) == [.5] * 3,
+                    'Unexpected fixed-sampling source sample')
+            images = images.to('cuda:0')
+            targets = [target.to('cuda:0') for target in targets]
+            stage[0] = 'Joint multiplier sweep ' + selected[index]
+            rng = rng_state()
+            with torch.no_grad():
+                a0_p6 = teacher.dist_prog(
+                    teacher.prev_norm(images), targets, stride=8, moe_mode=7)[0]
+                zero_observations = []
+                zero_p6 = render(teacher, images, targets, 0, zero_observations)
+            require(torch.allclose(a0_p6, zero_p6, atol=1e-6, rtol=1e-5),
+                    'k=0 does not match A0 forward')
+            with torch.no_grad():
+                restore_rng(rng)
+                base_terms, reference = detector_pass(
+                    teacher, images, metas, targets, zero_p6)
+                base_losses = loss_numbers(base_terms)
+            for multiplier in FACTORS:
+                restore_rng(rng)
+                observations = []
+                with torch.no_grad():
+                    p6 = render(teacher, images, targets, multiplier, observations)
+                    native_terms, native_state = detector_pass(
+                        teacher, images, metas, targets, p6)
+                    native_losses = loss_numbers(native_terms)
+                    restore_rng(rng)
+                    fixed_terms, fixed_state = detector_pass(
+                        teacher, images, metas, targets, p6, reference)
+                    fixed_losses = loss_numbers(fixed_terms)
+                if multiplier == 1:
+                    native_observations = []
+                    restore_rng(rng)
+                    with torch.no_grad():
+                        native_p6 = render(teacher, images, targets, None, native_observations)
+                    require(torch.allclose(p6, native_p6, atol=1e-6, rtol=1e-5),
+                            'k=1 differs from native V2 forward')
+                    del native_p6
+                scale_rows.append(dict(
+                    id=selected[index], multiplier=multiplier,
+                    native=native_losses, fixed=fixed_losses,
+                    native_delta=dict((key, native_losses[key] - base_losses[key])
+                                      for key in base_losses),
+                    fixed_delta=dict((key, fixed_losses[key] - base_losses[key])
+                                     for key in base_losses),
+                    sampling_changes=changes(reference, native_state),
+                    fixed_sampling_replay=dict(
+                        rpn_match_equal=torch.equal(
+                            reference['rpn_match'], fixed_state['rpn_match']),
+                        roi_match_equal=torch.equal(
+                            reference['roi_match'], fixed_state['roi_match']),
+                        rpn_labels_equal=torch.equal(
+                            reference['rpn_labels'], fixed_state['rpn_labels']),
+                        roi_labels_equal=torch.equal(
+                            reference['roi_labels'], fixed_state['roi_labels'])),
+                    modulation=observations))
+                del p6, native_terms, fixed_terms
+            del a0_p6, zero_p6, base_terms, images, targets
+            write_json(os.path.join(root, 'scale_sweep_metrics.json'), scale_rows)
+
+        require(a0.checksum(teacher, evaluation.GATE_PREFIX) ==
+                lineage['initial_teacher_sha256'],
+                'Joint frozen teacher changed during scale sweep')
         write_json(os.path.join(root, 'scale_sweep_metrics.json'), scale_rows)
+        del model
+        torch.cuda.empty_cache()
         summary = dict(
             stage=args.stage, samples=len(selected[:STAGES[args.stage]]),
             modulation_rows=len(modulation_rows), scale_rows=len(scale_rows),
