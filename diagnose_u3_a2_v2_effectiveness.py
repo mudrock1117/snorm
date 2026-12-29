@@ -244,7 +244,15 @@ def compare_propagation(baseline, modulated, meta, padded_shape):
         first, second = left[name], right[name]
         require(first.shape == second.shape,
                 'Feature propagation shape changed: ' + name)
-        item = dict(path=name, shape=list(first.shape), dtype=str(first.dtype))
+        module = name.split('#', 1)[0]
+        call_index = int(name.split('#', 1)[1].split('/', 1)[0])
+        item = dict(path=name, shape=list(first.shape), dtype=str(first.dtype),
+                    call_index=call_index)
+        if module == 'ahdr.encoder' or module.startswith('ahdr.local_attn.'):
+            item['ahdr_step'] = call_index // 2 + 1
+            item['branch'] = 'x0' if call_index % 2 == 0 else 'x1'
+        elif module.startswith('ahdr.cross_attn.') or module == 'ahdr.decoder':
+            item['ahdr_step'] = call_index + 1
         if first.is_floating_point() or first.is_complex():
             delta = second.float() - first.float()
             mask = (valid_mask(delta, meta, padded_shape)
@@ -274,6 +282,15 @@ def propagation_pass(teacher, images, metas, targets, multiplier, meta):
             losses = loss_numbers(terms)
     require(len(observations) == 2,
             'Propagation pass did not observe both late modulation steps')
+    for required in ('ahdr.encoder', 'ahdr.local_attn.scale1',
+                     'ahdr.cross_attn.scale1', 'ahdr.decoder',
+                     'backbone_fpn', 'rpn', 'roi'):
+        require(required in events and events[required],
+                'Missing feature propagation boundary: ' + required)
+    require(len(events['ahdr.encoder']) == 12
+            and len(events['ahdr.cross_attn.scale1']) == 6
+            and len(events['ahdr.decoder']) == 6,
+            'Unexpected six-step AHDR invocation counts')
     return events, losses, observations
 
 
@@ -301,9 +318,12 @@ def gradient_audit(teacher, images, metas, targets, meta, reference_losses, stag
         names = a0.KEYS + ('total',)
         for index, name in enumerate(names):
             stage[0] = 'independent gradient ' + name
-            g5, g6 = torch.autograd.grad(
-                independent_terms[name], (step5, step6),
-                retain_graph=(index < len(names) - 1), allow_unused=True)
+            if independent_terms[name].requires_grad:
+                g5, g6 = torch.autograd.grad(
+                    independent_terms[name], (step5, step6),
+                    retain_graph=(index < len(names) - 1), allow_unused=True)
+            else:
+                g5, g6 = None, None
             independent[name] = (g5, g6)
     del independent_terms, p6
 
@@ -321,9 +341,12 @@ def gradient_audit(teacher, images, metas, targets, meta, reference_losses, stag
         rows = {}
         for index, name in enumerate(names):
             stage[0] = 'shared gradient ' + name
-            shared_grad, = torch.autograd.grad(
-                shared_terms[name], (shared,),
-                retain_graph=(index < len(names) - 1), allow_unused=True)
+            if shared_terms[name].requires_grad:
+                shared_grad, = torch.autograd.grad(
+                    shared_terms[name], (shared,),
+                    retain_graph=(index < len(names) - 1), allow_unused=True)
+            else:
+                shared_grad = None
             g5, g6 = independent[name]
             rows[name] = core.gradient_report(g5, g6, shared_grad)
             rows[name]['loss'] = shared_losses[name]
