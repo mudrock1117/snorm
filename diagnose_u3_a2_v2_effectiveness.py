@@ -142,7 +142,6 @@ def load_arm(cfg, arm, initial_state, lineage, config_hash, initial_digest):
     a0.checked_state(teacher, initial_state['model'])
     require(a0.checksum(teacher) == lineage['initial_teacher_sha256'],
             'A0 initial teacher mismatch')
-    a0.require if hasattr(a0, 'require') else None
     record = audit_checkpoint(arm, teacher, lineage, config_hash, initial_digest)
     model.to(torch.device('cuda:0'))
     model.requires_grad_(False)
@@ -165,6 +164,7 @@ def setup(args):
 
     from detection.config import cfg
     from detection.data.build import build_data_loaders
+    from detection.modeling.build import build_detectors
     from torch.utils.data import DataLoader
 
     cfg.merge_from_file(args.config_file)
@@ -183,8 +183,10 @@ def setup(args):
     require(a0.sha_file(initial_path) == args.initial_sha256,
             'A0 initial checkpoint SHA256 mismatch')
     initial_state = torch.load(initial_path, map_location='cpu')
+    initial_model = build_detectors(cfg).eval()
     lineage = evaluation.load_initial(
-        _InitialTeacherProxy(initial_state), initial_state, config_hash)
+        initial_model.teacher, initial_state, config_hash)
+    del initial_model
     manifest = read_json(manifest_path)
     train_ids = list(map(str, manifest['train_ids']))
     selected = random.Random(0).sample(sorted(train_ids), 32)
@@ -206,35 +208,6 @@ def setup(args):
         num_workers=0, collate_fn=loader.collate_fn,
         generator=torch.Generator().manual_seed(0))
     return cfg, initial_state, lineage, config_hash, backend, manifest, selected, subset
-
-
-class _InitialTeacherProxy(object):
-    """Only the teacher state used by evaluation.load_initial is needed."""
-    def __init__(self, state):
-        self._state = state
-
-    def __getattr__(self, name):
-        if name == 'teacher':
-            return self
-        if name == 'state_dict':
-            return lambda: self._state['model']
-        if name == 'proj_norm':
-            return self
-        if name == 'render_net':
-            return self
-        if name == 'asan':
-            return None
-        if name == '_d4_enabled':
-            return False
-        if name == 'd4_adapter':
-            class ZeroAdapter(object):
-                def __getitem__(self, index):
-                    class Layer(object):
-                        def parameters(self):
-                            return []
-                    return Layer()
-            return ZeroAdapter()
-        raise AttributeError(name)
 
 
 def run(args, root):
