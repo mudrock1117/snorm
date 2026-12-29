@@ -119,17 +119,21 @@ Implemented in the current runner:
 Implemented in the second development increment:
 
 - Paired feature propagation capture for each arm and source image. The
-  baseline uses multiplier k=0 and the intervention uses the checkpoint's
-  native gate. Hooks record AHDR encoder/local-attention/cross-attention/
+  baseline uses multiplier k=0 and captures the D1 RPN/ROI sampling state;
+  the intervention uses the checkpoint's native gate and replays that fixed
+  sampling state. RPN predictions/proposals remain native so their changes
+  are observable, while the ROI head consumes the baseline sampled ROI inputs.
+  Hooks record AHDR encoder/local-attention/cross-attention/
   decoder invocations, the four ResNet backbone stages plus the
   `back_norm_w_snorm` boundary, RPN internals and ROI internals. The current
   detector passes a single backbone feature tensor to RPN; no separate FPN
   module is exposed in this path, so the report does not invent an FPN stage.
 - Shape-matched floating activations record baseline/modulated RMS, delta RMS
   and relative delta RMS; discrete tensors record exact equality and changed-
-  element counts. When RPN proposal or ROI sample counts change, the report
-  records both shapes and RMS summaries without inventing elementwise
-  correspondence. AHDR call indices map back to temporal steps and x0/x1 branches.
+  element counts. When native RPN proposal counts change, the report records
+  both shapes and RMS summaries without inventing elementwise correspondence.
+  ROI sampling is replayed from the baseline. AHDR call indices map back to
+  temporal steps and x0/x1 branches.
 - Independent Step5 and Step6 coefficient tensors are passed through the
   actual late-render recomputation boundary. Each A0 detection loss and total
   loss is differentiated with respect to Step5, Step6 and a shared coefficient
@@ -137,7 +141,8 @@ Implemented in the second development increment:
   `disconnected` and `nonfinite`, and report additivity, cosine and
   cancellation when defined.
 - Gradient audits run on the first eight deterministic images per arm;
-  propagation capture runs on the complete selected stage cohort.
+  propagation capture runs on the complete selected stage cohort. Each
+  propagation row also records RPN/ROI match, label and sampler replay checks.
 - New artifacts: `feature_propagation_metrics.json` and
   `gradient_decomposition_metrics.json`, alongside the existing modulation,
   checkpoint, scale-sweep and provenance reports.
