@@ -57,6 +57,30 @@ def tensor_stats(value, mask=None, label='tensor'):
                 max=finite_number(flat.abs().max().item(), label + '/max_abs'))
 
 
+def tensor_moments(value, mask=None, label='tensor'):
+    """Finite mean/RMS summary for large propagation activations (no quantile sort)."""
+    require(torch.is_tensor(value), label + ' must be a tensor')
+    selected = value.detach()
+    if mask is not None:
+        mask = mask.to(device=selected.device, dtype=torch.bool)
+        if mask.dim() == selected.dim() - 1:
+            mask = mask.unsqueeze(1)
+        try:
+            mask = mask.expand_as(selected)
+        except RuntimeError:
+            raise RuntimeError(label + ' mask is not broadcastable')
+        selected = selected.masked_select(mask)
+    else:
+        selected = selected.reshape(-1)
+    require(selected.numel() > 0, label + ' has no valid elements')
+    selected = selected.float()
+    require(torch.isfinite(selected).all().item(), label + ' contains non-finite values')
+    return dict(count=int(selected.numel()),
+                mean=finite_number(selected.mean().item(), label + '/mean'),
+                rms=finite_number(selected.pow(2).mean().sqrt().item(), label + '/rms'),
+                max_abs=finite_number(selected.abs().max().item(), label + '/max_abs'))
+
+
 def valid_region_mask(feature, img_shape, padded_shape):
     """Build an NCHW spatial mask from metadata ordered as (width, height)."""
     require(torch.is_tensor(feature) and feature.dim() >= 2,
