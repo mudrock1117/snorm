@@ -97,7 +97,7 @@ def scaled_blend(multiplier, observations, meta=None, padded_shape=None):
         v2.blend = original
 
 
-def render(teacher, images, targets, multiplier, observations, meta=None):
+def render(teacher, images, targets, multiplier, observations, meta=None, step_coefficients=None):
     from detection.modeling.HDR.OURS.OHDR import box_blur
 
     def run():
@@ -105,7 +105,7 @@ def render(teacher, images, targets, multiplier, observations, meta=None):
             teacher.prev_norm(images), targets, stride=8, moe_mode=7)[0]
 
     with scaled_blend(multiplier, observations, meta, images.shape[-2:]):
-        return v2.late_render(teacher.proj_norm, run, box_blur)
+        return v2.late_render(teacher.proj_norm, run, box_blur,\n                             step_coefficients=step_coefficients)
 
 
 def loss_numbers(terms):
@@ -129,6 +129,195 @@ def valid_mask(feature, meta, padded_shape):
     mask = torch.zeros((1, 1, h, w), dtype=torch.bool, device=feature.device)
     mask[:, :, :valid_h, :valid_w] = True
     return mask
+
+
+
+def capture_tree(value):
+    """Copy tensor leaves to CPU so paired activations do not retain GPU memory."""
+    if torch.is_tensor(value):
+        return value.detach().cpu().clone()
+    if isinstance(value, dict):
+        return dict((str(key), capture_tree(item)) for key, item in value.items())
+    if isinstance(value, tuple):
+        return tuple(capture_tree(item) for item in value)
+    if isinstance(value, list):
+        return [capture_tree(item) for item in value]
+    return None
+
+
+def flatten_tree(value, prefix=''):
+    result = {}
+    if torch.is_tensor(value):
+        result[prefix or 'tensor'] = value
+    elif isinstance(value, dict):
+        for key, item in value.items():
+            result.update(flatten_tree(item, prefix + '/' + str(key)))
+    elif isinstance(value, (tuple, list)):
+        for index, item in enumerate(value):
+            result.update(flatten_tree(item, prefix + '/' + str(index)))
+    return result
+
+
+@contextmanager
+def propagation_hooks(teacher):
+    """Observe AHDR stages and the real Backbone/FPN -> RPN -> ROI path."""
+    from contextlib import ExitStack
+
+    renderer = teacher.proj_norm.render_net
+    modules = [
+        ('ahdr.encoder', renderer.encoder),
+        ('ahdr.local_attn.scale1', renderer.local_attn[0]),
+        ('ahdr.local_attn.scale2', renderer.local_attn[1]),
+        ('ahdr.local_attn.scale3', renderer.local_attn[2]),
+        ('ahdr.cross_attn.scale1', renderer.cross_attn[0]),
+        ('ahdr.cross_attn.scale2', renderer.cross_attn[1]),
+        ('ahdr.cross_attn.scale3', renderer.cross_attn[2]),
+        ('ahdr.decoder', renderer.decoder),
+    ]
+    for prefix, root in (
+            ('backbone_fpn', teacher.back_norm_w_snorm),
+            ('rpn', teacher.rpn_norm),
+            ('roi', teacher.box_head_norm)):
+        if isinstance(root, torch.nn.Module):
+            modules.append((prefix, root))
+            for name, child in root.named_modules():
+                if name:
+                    modules.append((prefix + '.' + name, child))
+
+    events = {}
+    counts = {}
+    pending = {}
+    seen = set()
+    with ExitStack() as stack:
+        for name, module in modules:
+            if id(module) in seen or not isinstance(module, torch.nn.Module):
+                continue
+            seen.add(id(module))
+            counts[name] = 0
+            pending[name] = []
+
+            def before(mod, args, key=name):
+                pending[key].append(capture_tree(args))
+
+            def after(mod, args, output, key=name):
+                index = counts[key]
+                counts[key] += 1
+                inputs = pending[key].pop()
+                events.setdefault(key, []).append(dict(
+                    call=index, inputs=inputs, outputs=capture_tree(output)))
+
+            stack.callback(module.register_forward_pre_hook(before).remove)
+            stack.callback(module.register_forward_hook(after).remove)
+        yield events
+
+
+def compare_propagation(baseline, modulated, meta, padded_shape):
+    left, right = {}, {}
+
+    def collect(events, target):
+        for module, calls in events.items():
+            for call in calls:
+                prefix = '{}#{:03d}'.format(module, call['call'])
+                for side in ('inputs', 'outputs'):
+                    for name, tensor in flatten_tree(call[side]).items():
+                        target[prefix + '/' + side + name] = tensor
+
+    collect(baseline, left)
+    collect(modulated, right)
+    require(set(left) == set(right),
+            'Feature propagation hook paths or invocation counts changed')
+    rows = []
+    for name in sorted(left):
+        first, second = left[name], right[name]
+        require(first.shape == second.shape,
+                'Feature propagation shape changed: ' + name)
+        item = dict(path=name, shape=list(first.shape), dtype=str(first.dtype))
+        if first.is_floating_point() or first.is_complex():
+            delta = second.float() - first.float()
+            mask = (valid_mask(delta, meta, padded_shape)
+                    if delta.dim() == 4 and delta.shape[0] == 1 else None)
+            base_stats = core.tensor_stats(first.float(), mask, name + '/baseline')
+            active_stats = core.tensor_stats(second.float(), mask, name + '/modulated')
+            delta_stats = core.tensor_stats(delta, mask, name + '/delta')
+            item.update(baseline_rms=base_stats['rms'],
+                        modulated_rms=active_stats['rms'],
+                        delta_rms=delta_stats['rms'],
+                        relative_delta_rms=delta_stats['rms'] /
+                        max(base_stats['rms'], core.EPS))
+        else:
+            item.update(exact=torch.equal(first, second),
+                        changed=int((first != second).sum().item()),
+                        elements=int(first.numel()))
+        rows.append(item)
+    return rows
+
+
+def propagation_pass(teacher, images, metas, targets, multiplier, meta):
+    observations = []
+    with propagation_hooks(teacher) as events:
+        with torch.no_grad():
+            p6 = render(teacher, images, targets, multiplier, observations, meta)
+            terms = freq.detection(teacher, images, metas, targets, p6)
+            losses = loss_numbers(terms)
+    require(len(observations) == 2,
+            'Propagation pass did not observe both late modulation steps')
+    return events, losses, observations
+
+
+def gradient_audit(teacher, images, metas, targets, meta, reference_losses, stage):
+    """Differentiate one loss through separate Step5/Step6 gate inputs and shared input."""
+    gate = teacher.proj_norm.frequency_gate.coefficients
+    original = gate.detach()
+    step5 = original.clone().requires_grad_(True)
+    step6 = original.clone().requires_grad_(True)
+    shared = original.clone().requires_grad_(True)
+    rng = rng_state()
+
+    stage[0] = 'independent Step5/Step6 gradient forward'
+    with torch.enable_grad():
+        p6 = render(teacher, images, targets, None, [], meta,
+                    step_coefficients=(step5, step6))
+        independent_terms = freq.detection(teacher, images, metas, targets, p6)
+        independent_losses = loss_numbers(independent_terms)
+        for key, value in reference_losses.items():
+            require(abs(independent_losses[key] - value) <=
+                    1e-6 + 1e-5 * abs(value),
+                    'Independent-gradient forward parity failed: ' + key)
+
+        independent = {}
+        names = a0.KEYS + ('total',)
+        for index, name in enumerate(names):
+            stage[0] = 'independent gradient ' + name
+            g5, g6 = torch.autograd.grad(
+                independent_terms[name], (step5, step6),
+                retain_graph=(index < len(names) - 1), allow_unused=True)
+            independent[name] = (g5, g6)
+    del independent_terms, p6
+
+    stage[0] = 'shared Step5/Step6 gradient forward'
+    restore_rng(rng)
+    with torch.enable_grad():
+        shared_p6 = render(teacher, images, targets, None, [], meta,
+                           step_coefficients=(shared, shared))
+        shared_terms = freq.detection(teacher, images, metas, targets, shared_p6)
+        shared_losses = loss_numbers(shared_terms)
+        for key, value in reference_losses.items():
+            require(abs(shared_losses[key] - value) <=
+                    1e-6 + 1e-5 * abs(value),
+                    'Shared-gradient forward parity failed: ' + key)
+        rows = {}
+        for index, name in enumerate(names):
+            stage[0] = 'shared gradient ' + name
+            shared_grad, = torch.autograd.grad(
+                shared_terms[name], (shared,),
+                retain_graph=(index < len(names) - 1), allow_unused=True)
+            g5, g6 = independent[name]
+            rows[name] = core.gradient_report(g5, g6, shared_grad)
+            rows[name]['loss'] = shared_losses[name]
+    del shared_terms, shared_p6, independent
+    require(all(parameter.grad is None for parameter in teacher.parameters()),
+            'Diagnostic gradient leaked into frozen model .grad buffers')
+    return rows
 
 
 def audit_checkpoint(arm, teacher, initial_lineage, config_hash, initial_digest):
