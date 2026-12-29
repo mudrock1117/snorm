@@ -9,6 +9,7 @@ import math
 import os
 import random
 import re
+import subprocess
 from contextlib import contextmanager
 
 import numpy as np
@@ -221,7 +222,7 @@ def run(args, root):
         backend=backend, seed=0, cohort_seed=0, selected_ids=selected[:STAGES[args.stage]],
         source_manifest_sha256=a0.sha_file(os.path.join(a0.OUTPUT, 'source_manifest.json')),
         diagnostic_protocol='checkpoint audit + Step5/6 modulation + Joint paired loss sweep',
-        git_sha='record with git rev-parse HEAD on the execution host')
+        git_sha=subprocess.check_output(['git', 'rev-parse', 'HEAD']).decode('ascii').strip())
     write_json(os.path.join(root, 'provenance.json'), provenance)
     write_json(os.path.join(root, 'sample_manifest.json'),
                dict(seed=0, source=a0.SOURCE, selected=selected[:STAGES[args.stage]],
