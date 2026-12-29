@@ -40,10 +40,15 @@ def blend(legacy, f0, f1, w0, w1, coefficients, mode, blur, kernel):
     return legacy + delta[:, :1] * high + delta[:, 1:] * low
 
 
-def late_render(norm, run, blur):
+def late_render(norm, run, blur, step_coefficients=None):
     renderer = norm.render_net
     fusion = renderer.cross_attn[0]
     gate = norm.frequency_gate
+    if step_coefficients is not None:
+        require(len(step_coefficients) == 2, 'Diagnostic render needs Step5 and Step6 coefficients')
+        require(all(torch.is_tensor(value) and value.shape == gate.coefficients.shape
+                    and value.device == gate.coefficients.device
+                    for value in step_coefficients), 'Invalid diagnostic step coefficients')
     original = norm._legacy_render_tensor
     legacy_mix = fusion._multiband_fusion
     count = [0]
@@ -62,7 +67,9 @@ def late_render(norm, run, blur):
             with patch(fusion, '_multiband_fusion', mix):
                 return original(first, current, second)
 
-        inputs = (x0, x1, x2, gate.coefficients)
+        coefficients = (gate.coefficients if step_coefficients is None
+                        else step_coefficients[count[0] - 5])
+        inputs = (x0, x1, x2, coefficients)
         if not torch.is_grad_enabled():
             return operation(*inputs)
         label = 'A2-V2 step {}'.format(count[0])
