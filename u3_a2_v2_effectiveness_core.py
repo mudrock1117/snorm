@@ -29,8 +29,31 @@ def finite_number(value, label):
     return result
 
 
+QUANTILE_MAX_SAMPLES = 65536
+
+
+def _deterministic_quantile_sample(flat, max_samples=QUANTILE_MAX_SAMPLES):
+    """Select at most max_samples evenly spaced flattened values, endpoints included."""
+    count = int(flat.numel())
+    require(count > 0, 'Cannot sample quantiles from an empty tensor')
+    require(type(max_samples) is int and max_samples > 1,
+            'Quantile sample bound must be an integer greater than one')
+    sample_count = min(count, max_samples)
+    if sample_count == count:
+        return flat
+    # Integer arithmetic avoids RNG state and floating-point index rounding.
+    positions = torch.arange(sample_count, device=flat.device, dtype=torch.long)
+    indices = (positions * (count - 1)) // (sample_count - 1)
+    return flat.index_select(0, indices)
+
+
 def tensor_stats(value, mask=None, label='tensor'):
-    """Summarize selected elements; mask excludes right/bottom padding."""
+    """Exact moments/extrema plus exact-or-deterministically-sampled quantiles.
+
+    Mean, RMS and max_abs use every valid element. For more than
+    QUANTILE_MAX_SAMPLES valid elements, median and P95 are estimates from
+    deterministic, evenly spaced flattened indices (including both endpoints).
+    """
     require(torch.is_tensor(value), label + ' must be a tensor')
     selected = value.detach()
     if mask is not None:
@@ -46,17 +69,22 @@ def tensor_stats(value, mask=None, label='tensor'):
         selected = selected.reshape(-1)
     require(selected.numel() > 0, label + ' has no valid elements')
     selected = selected.float()
+    # Check every valid value before computing any statistic; NaN/Inf must fail.
     require(torch.isfinite(selected).all().item(), label + ' contains non-finite values')
     flat = selected.reshape(-1)
-    quantiles = torch.quantile(flat, torch.tensor(
-        [0.50, 0.95], device=flat.device, dtype=flat.dtype))
+    sample = _deterministic_quantile_sample(flat)
+    quantiles = torch.quantile(sample, torch.tensor(
+        [0.50, 0.95], device=sample.device, dtype=sample.dtype))
     return dict(count=int(flat.numel()),
                 mean=finite_number(flat.mean().item(), label + '/mean'),
                 rms=finite_number(flat.pow(2).mean().sqrt().item(), label + '/rms'),
                 median=finite_number(quantiles[0].item(), label + '/median'),
                 p95=finite_number(quantiles[1].item(), label + '/p95'),
-                max=finite_number(flat.abs().max().item(), label + '/max_abs'))
-
+                max=finite_number(flat.abs().max().item(), label + '/max_abs'),
+                quantile_method=('exact' if sample.numel() == flat.numel()
+                                 else 'deterministic_evenly_spaced_sample'),
+                quantile_sample_count=int(sample.numel()),
+                quantile_population_count=int(flat.numel()))
 
 def tensor_moments(value, mask=None, label='tensor'):
     """Finite mean/RMS summary for large propagation activations (no quantile sort)."""

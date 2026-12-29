@@ -159,5 +159,105 @@ class CoreTests(unittest.TestCase):
                 core.create_run_directory(root, 'run01')
 
 
+    def test_tensor_stats_small_tensor_uses_exact_quantiles(self):
+        value = torch.tensor([1.0, 9.0, 2.0, 8.0, 3.0, 7.0, 4.0, 6.0])
+        result = core.tensor_stats(value)
+        expected = torch.quantile(value, torch.tensor([0.50, 0.95]))
+        self.assertEqual(result['quantile_method'], 'exact')
+        self.assertEqual(result['quantile_sample_count'], value.numel())
+        self.assertAlmostEqual(result['median'], float(expected[0]))
+        self.assertAlmostEqual(result['p95'], float(expected[1]))
+
+    def test_tensor_stats_large_tensor_bounds_quantile_input(self):
+        value = torch.arange(200000, dtype=torch.float32)
+        original = torch.quantile
+        seen = []
+        def guarded(input_tensor, q, *args, **kwargs):
+            seen.append(input_tensor.numel())
+            self.assertLessEqual(input_tensor.numel(), core.QUANTILE_MAX_SAMPLES)
+            return original(input_tensor, q, *args, **kwargs)
+        torch.quantile = guarded
+        try:
+            result = core.tensor_stats(value)
+        finally:
+            torch.quantile = original
+        self.assertEqual(seen, [core.QUANTILE_MAX_SAMPLES])
+        self.assertEqual(result['quantile_method'], 'deterministic_evenly_spaced_sample')
+        self.assertEqual(result['quantile_sample_count'], core.QUANTILE_MAX_SAMPLES)
+        self.assertEqual(result['quantile_population_count'], value.numel())
+
+    def test_tensor_stats_large_sample_is_reproducible(self):
+        value = torch.sin(torch.arange(250000, dtype=torch.float32))
+        first = core.tensor_stats(value)
+        second = core.tensor_stats(value)
+        self.assertEqual(first, second)
+        torch.manual_seed(1234)
+        rng_before = torch.get_rng_state().clone()
+        core.tensor_stats(value)
+        self.assertTrue(torch.equal(rng_before, torch.get_rng_state()))
+
+    def test_tensor_stats_padding_mask_excludes_padding(self):
+        value = torch.tensor([[[[1.0, 2.0, 100000.0],
+                                [3.0, 4.0, -100000.0]]]])
+        mask = torch.tensor([[[[1, 1, 0], [1, 1, 0]]]], dtype=torch.bool)
+        result = core.tensor_stats(value, mask)
+        self.assertEqual(result['count'], 4)
+        self.assertAlmostEqual(result['mean'], 2.5)
+        self.assertAlmostEqual(result['rms'], (7.5 ** 0.5), places=5)
+        self.assertEqual(result['max'], 4.0)
+        self.assertAlmostEqual(result['median'], 2.5)
+        self.assertEqual(result['quantile_population_count'], 4)
+
+    def test_tensor_stats_moments_and_max_use_full_population(self):
+        value = torch.zeros(200000, dtype=torch.float32)
+        value[1] = 1000000.0
+        result = core.tensor_stats(value)
+        self.assertAlmostEqual(result['mean'], 5.0, places=5)
+        self.assertAlmostEqual(result['rms'], (5000000.0) ** 0.5, places=2)
+        self.assertEqual(result['max'], 1000000.0)
+        self.assertEqual(result['quantile_sample_count'], core.QUANTILE_MAX_SAMPLES)
+
+    def test_tensor_stats_sampled_quantiles_match_population_definition(self):
+        value = torch.arange(200000, dtype=torch.float32)
+        result = core.tensor_stats(value)
+        exact = torch.quantile(value, torch.tensor([0.50, 0.95]))
+        self.assertLessEqual(abs(result['median'] - float(exact[0])), 3.0)
+        self.assertLessEqual(abs(result['p95'] - float(exact[1])), 3.0)
+
+    def test_tensor_stats_rejects_nonfinite_valid_values(self):
+        for bad in (float('nan'), float('inf')):
+            with self.assertRaises(RuntimeError):
+                core.tensor_stats(torch.tensor([1.0, bad, 3.0]))
+
+    def test_tensor_stats_nonfinite_padding_is_excluded_by_mask(self):
+        value = torch.tensor([[[[1.0, 2.0, float('nan')]]]])
+        mask = torch.tensor([[[[1, 1, 0]]]], dtype=torch.bool)
+        result = core.tensor_stats(value, mask)
+        self.assertEqual(result['count'], 2)
+        self.assertEqual(result['max'], 2.0)
+
+    def test_tensor_stats_noncontiguous_tensor(self):
+        value = torch.arange(60, dtype=torch.float32).reshape(3, 4, 5).transpose(1, 2)
+        self.assertFalse(value.is_contiguous())
+        result = core.tensor_stats(value)
+        self.assertEqual(result['count'], value.numel())
+        self.assertAlmostEqual(result['mean'], float(value.mean()))
+        self.assertEqual(result['max'], float(value.abs().max()))
+
+    def test_tensor_stats_empty_valid_region_rejected(self):
+        value = torch.ones(1, 2, 3, 4)
+        mask = torch.zeros(1, 1, 3, 4, dtype=torch.bool)
+        with self.assertRaises(RuntimeError):
+            core.tensor_stats(value, mask)
+
+    def test_tensor_stats_cuda_when_available(self):
+        if not torch.cuda.is_available():
+            self.skipTest('CUDA is not available in this test environment')
+        value = torch.arange(100000, dtype=torch.float32, device='cuda')
+        result = core.tensor_stats(value)
+        self.assertEqual(result['quantile_sample_count'], core.QUANTILE_MAX_SAMPLES)
+        self.assertAlmostEqual(result['mean'], float(value.mean().cpu()))
+
+
 if __name__ == '__main__':
     unittest.main()
