@@ -63,6 +63,14 @@ class CoreTests(unittest.TestCase):
         self.assertAlmostEqual(result['combined']['rms'], 2.5)
         self.assertEqual(result['combined']['count'], 4)
 
+    def test_valid_region_mask_uses_width_height_metadata(self):
+        feature = torch.zeros(1, 3, 4, 8)
+        mask = core.valid_region_mask(feature, (6, 2), (4, 8))
+        self.assertEqual(int(mask.sum()), 12)
+        self.assertTrue(torch.all(mask[:, :, :2, :6]))
+        self.assertFalse(torch.any(mask[:, :, 2:, :]))
+        self.assertFalse(torch.any(mask[:, :, :, 6:]))
+
     def test_gradient_additivity(self):
         shared = torch.tensor([1., -2., 3.])
         g5 = torch.tensor([2., -1., 1.])
