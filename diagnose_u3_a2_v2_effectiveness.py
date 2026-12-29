@@ -236,33 +236,57 @@ def compare_propagation(baseline, modulated, meta, padded_shape):
     rows = []
     for name in sorted(left):
         first, second = left[name], right[name]
-        require(first.shape == second.shape,
-                'Feature propagation shape changed: ' + name)
         module = name.split('#', 1)[0]
         call_index = int(name.split('#', 1)[1].split('/', 1)[0])
-        item = dict(path=name, shape=list(first.shape), dtype=str(first.dtype),
+        item = dict(path=name, baseline_shape=list(first.shape),
+                    modulated_shape=list(second.shape), dtype=str(first.dtype),
                     call_index=call_index)
         if module == 'ahdr.encoder' or module.startswith('ahdr.local_attn.'):
             item['ahdr_step'] = call_index // 2 + 1
             item['branch'] = 'x0' if call_index % 2 == 0 else 'x1'
         elif module.startswith('ahdr.cross_attn.') or module == 'ahdr.decoder':
             item['ahdr_step'] = call_index + 1
+        same_shape = first.shape == second.shape
+        item['shape_equal'] = bool(same_shape)
+        if not same_shape and not (module.startswith('rpn') or module.startswith('roi')):
+            require(False, 'Unexpected AHDR/backbone feature shape change: ' + name)
+        if first.numel() == 0 or second.numel() == 0:
+            item.update(empty_baseline=first.numel() == 0,
+                        empty_modulated=second.numel() == 0,
+                        baseline_elements=int(first.numel()),
+                        modulated_elements=int(second.numel()))
+            rows.append(item)
+            continue
         if first.is_floating_point() or first.is_complex():
-            delta = second.float() - first.float()
-            mask = (valid_mask(delta, meta, padded_shape)
-                    if delta.dim() == 4 and delta.shape[0] == 1 else None)
-            base_stats = core.tensor_stats(first.float(), mask, name + '/baseline')
-            active_stats = core.tensor_stats(second.float(), mask, name + '/modulated')
-            delta_stats = core.tensor_stats(delta, mask, name + '/delta')
+            mask_a = (valid_mask(first, meta, padded_shape)
+                      if first.dim() == 4 and first.shape[0] == 1 else None)
+            mask_b = (valid_mask(second, meta, padded_shape)
+                      if second.dim() == 4 and second.shape[0] == 1 else None)
+            base_stats = core.tensor_stats(first.float(), mask_a, name + '/baseline')
+            active_stats = core.tensor_stats(second.float(), mask_b, name + '/modulated')
             item.update(baseline_rms=base_stats['rms'],
                         modulated_rms=active_stats['rms'],
-                        delta_rms=delta_stats['rms'],
-                        relative_delta_rms=delta_stats['rms'] /
+                        relative_rms_change=(active_stats['rms'] - base_stats['rms']) /
                         max(base_stats['rms'], core.EPS))
+            if same_shape:
+                delta = second.float() - first.float()
+                mask = (valid_mask(delta, meta, padded_shape)
+                        if delta.dim() == 4 and delta.shape[0] == 1 else None)
+                delta_stats = core.tensor_stats(delta, mask, name + '/delta')
+                item.update(delta_rms=delta_stats['rms'],
+                            relative_delta_rms=delta_stats['rms'] /
+                            max(base_stats['rms'], core.EPS))
+            else:
+                item['elementwise_delta'] = 'undefined_due_to_variable_proposal_or_roi_count'
         else:
-            item.update(exact=torch.equal(first, second),
-                        changed=int((first != second).sum().item()),
-                        elements=int(first.numel()))
+            if same_shape:
+                item.update(exact=torch.equal(first, second),
+                            changed=int((first != second).sum().item()),
+                            elements=int(first.numel()))
+            else:
+                item.update(exact=None, changed=None,
+                            baseline_elements=int(first.numel()),
+                            modulated_elements=int(second.numel()))
         rows.append(item)
     return rows
 
