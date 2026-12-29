@@ -137,6 +137,9 @@ Implemented in the second development increment:
   cancellation when defined.
 - Gradient audits run on the first eight deterministic images per arm;
   propagation capture runs on the complete selected stage cohort.
+- New artifacts: `feature_propagation_metrics.json` and
+  `gradient_decomposition_metrics.json`, alongside the existing modulation,
+  checkpoint, scale-sweep and provenance reports.
 
 Still not implemented; these remain explicit blockers and must not be treated
 as engineering PASS:
@@ -165,7 +168,7 @@ python diagnose_u3_a2_v2_effectiveness.py \
   --initial-sha256 <A0_INITIAL_SHA256>
 ```
 
-Full (32-image four-arm modulation cohort; eight-image paired Joint sweep):
+Full (32-image four-arm modulation and propagation cohort; eight-image gradient cohort per arm and eight-image paired Joint sweep):
 
 ```bash
 python diagnose_u3_a2_v2_effectiveness.py \
