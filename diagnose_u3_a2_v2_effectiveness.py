@@ -527,7 +527,7 @@ def run(args, root):
                dict(seed=0, source=a0.SOURCE, selected=selected[:STAGES[args.stage]],
                     d1_fixed_ids=d1_ids,
                     additional_source_ids=extra_ids,
-                    fixed_sampling_ids=d1_ids,
+                    fixed_sampling_ids=selected[:min(8, STAGES[args.stage])],
                     fixed_sampling_protocol='D1 pilot02 first eight IDs in recorded order'))
 
     checkpoint_records = {}
