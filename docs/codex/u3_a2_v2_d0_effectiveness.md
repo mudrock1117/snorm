@@ -93,3 +93,66 @@ Engineering PASS is not scientific support. A tiny residual can explain weak
 intervention magnitude but does not establish that stronger modulation helps.
 Negative and positive multipliers are diagnostic interventions, not model
 selection. No detection-performance improvement is claimed by this tool.
+
+
+## Main runner implementation status (GitHub branch)
+
+The current main entry point is
+`diagnose_u3_a2_v2_effectiveness.py`. It is an incremental implementation,
+not yet the complete D0 acceptance runner.
+
+Implemented in the current runner:
+
+- Loads and lineage-checks the A0 initial checkpoint and all four V2 arm
+  checkpoints; records checkpoint hashes, progress fields, gate coefficients,
+  and frozen-teacher checksums.
+- Uses a deterministic 32-image `bdd_daytime_clear_train` cohort for the
+  four-arm Step5/Step6 modulation audit (two images in Smoke).
+- Records the native gate limit, logits, tanh response, delta, high/low
+  residual RMS and Joint cancellation metrics at the two late AHDR steps.
+- Runs the eight requested Joint multipliers on the first eight fixed-gradient
+  cohort images, recording native and fixed-sampling detection losses, paired
+  deltas, proposal/matcher/sampler changes, and k=0/k=1 forward parity.
+- Loads one detector at a time to avoid holding four copies on the single
+  visible GPU. Model parameters remain frozen and checkpoint files are read-only.
+
+Not yet implemented; these are explicit blockers and must not be treated as
+engineering PASS:
+
+- Feature propagation hooks and attenuation summaries from Scale1 through
+  Step5/Step6, Backbone/FPN, RPN and fixed-proposal ROI outputs.
+- Independent Step5/Step6 coefficient-gradient decomposition and its
+  connected-zero/disconnected/non-finite classification.
+- Full formal D0 acceptance, including the complete expected metric manifest,
+  parity/replay checks and all required output-file assertions.
+
+The runner therefore writes `engineering_status=PARTIAL_NOT_ACCEPTED`,
+`engineering_pass.json` with `NOT_ACCEPTED`, and
+`scientific_support=UNASSESSED`. Do not describe this implementation as D0
+complete, do not use its output to choose a V3 design, and do not synchronize
+it to Gitee or a server before review.
+
+### Current runner commands
+
+Smoke (two source images):
+
+```bash
+python diagnose_u3_a2_v2_effectiveness.py \
+  --stage smoke --run-id a2v2_d0_smoke01 \
+  --config-file configs/dbias/city_2_foggy/domain_det_s0_moe_bn_color_train800_test800.yaml \
+  --initial-sha256 <A0_INITIAL_SHA256>
+```
+
+Full (32-image four-arm modulation cohort; eight-image paired Joint sweep):
+
+```bash
+python diagnose_u3_a2_v2_effectiveness.py \
+  --stage full --run-id a2v2_d0_full01 \
+  --config-file configs/dbias/city_2_foggy/domain_det_s0_moe_bn_color_train800_test800.yaml \
+  --initial-sha256 <A0_INITIAL_SHA256>
+```
+
+The current runner requires one visible CUDA device and the repository's
+Python 3.6 / PyTorch 1.9.1 environment. Neither command has been executed as
+part of the GitHub-only implementation work. CPU unit tests and GPU Smoke
+remain unverified until run in the repository environment.
