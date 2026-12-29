@@ -388,7 +388,7 @@ def run(args, root):
                    dict(stage=stage[0], error=str(exc)))
         raise
     finally:
-        for model in models.values():
+        if 'model' in locals():
             del model
         torch.cuda.empty_cache()
 
