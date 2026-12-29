@@ -203,8 +203,11 @@ def propagation_hooks(teacher):
             counts[name] = 0
             pending[name] = []
 
+            input_boundaries = ('ahdr.encoder', 'ahdr.cross_attn.scale1',
+                                'ahdr.decoder', 'rpn', 'roi')
+
             def before(mod, args, key=name):
-                pending[key].append(capture_tree(args))
+                pending[key].append(capture_tree(args) if key in input_boundaries else None)
 
             def after(mod, args, output, key=name):
                 index = counts[key]
