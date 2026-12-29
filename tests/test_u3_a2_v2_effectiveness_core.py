@@ -63,6 +63,13 @@ class CoreTests(unittest.TestCase):
         self.assertAlmostEqual(result['combined']['rms'], 2.5)
         self.assertEqual(result['combined']['count'], 4)
 
+    def test_tensor_moments_respects_padding_mask(self):
+        value = torch.tensor([[[[3.0, 4.0, 100.0], [0.0, 0.0, 100.0]]]])
+        mask = torch.tensor([[[[1, 1, 0], [1, 1, 0]]]], dtype=torch.bool)
+        result = core.tensor_moments(value, mask)
+        self.assertEqual(result['count'], 4)
+        self.assertAlmostEqual(result['rms'], 2.5)
+
     def test_valid_region_mask_uses_width_height_metadata(self):
         feature = torch.zeros(1, 3, 4, 8)
         mask = core.valid_region_mask(feature, (6, 2), (4, 8))
