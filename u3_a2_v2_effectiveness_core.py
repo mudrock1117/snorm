@@ -259,6 +259,19 @@ def checkpoint_progress(state):
                 trainable_elements=int(state['protocol'].get('trainable_elements', -1)))
 
 
+def tree_equal(first, second):
+    """Compare nested sampler state without assuming a flat tensor structure."""
+    if torch.is_tensor(first) and torch.is_tensor(second):
+        return torch.equal(first, second)
+    if isinstance(first, (tuple, list)) and isinstance(second, type(first)):
+        return len(first) == len(second) and all(
+            tree_equal(left, right) for left, right in zip(first, second))
+    if isinstance(first, dict) and isinstance(second, dict):
+        return set(first) == set(second) and all(
+            tree_equal(first[key], second[key]) for key in first)
+    return first == second
+
+
 @contextmanager
 def temporary_patch(obj, name, replacement):
     require(name not in obj.__dict__, 'Refusing to replace existing instance patch: ' + name)
