@@ -680,6 +680,23 @@ def run(args, root):
                     require(torch.allclose(p6, native_p6, atol=1e-6, rtol=1e-5),
                             'k=1 differs from native V2 forward')
                     del native_p6
+                replay = dict(
+                    rpn_match_equal=torch.equal(
+                        reference['rpn_match'], fixed_state['rpn_match']),
+                    roi_match_equal=torch.equal(
+                        reference['roi_match'], fixed_state['roi_match']),
+                    rpn_labels_equal=torch.equal(
+                        reference['rpn_labels'], fixed_state['rpn_labels']),
+                    roi_labels_equal=torch.equal(
+                        reference['roi_labels'], fixed_state['roi_labels']),
+                    rpn_samples_equal=core.tree_equal(
+                        reference['rpn_samples'], fixed_state['rpn_samples']),
+                    roi_samples_equal=core.tree_equal(
+                        reference['roi_samples'], fixed_state['roi_samples']),
+                    roi_inputs_equal=core.tree_equal(
+                        reference['roi_inputs'][:3], fixed_state['roi_inputs'][:3]))
+                require(all(replay.values()),
+                        'Joint multiplier fixed-sampling replay mismatch')
                 scale_rows.append(dict(
                     id=selected[index], multiplier=multiplier,
                     native=native_losses, fixed=fixed_losses,
@@ -688,15 +705,7 @@ def run(args, root):
                     fixed_delta=dict((key, fixed_losses[key] - base_losses[key])
                                      for key in base_losses),
                     sampling_changes=changes(reference, native_state),
-                    fixed_sampling_replay=dict(
-                        rpn_match_equal=torch.equal(
-                            reference['rpn_match'], fixed_state['rpn_match']),
-                        roi_match_equal=torch.equal(
-                            reference['roi_match'], fixed_state['roi_match']),
-                        rpn_labels_equal=torch.equal(
-                            reference['rpn_labels'], fixed_state['rpn_labels']),
-                        roi_labels_equal=torch.equal(
-                            reference['roi_labels'], fixed_state['roi_labels'])),
+                    fixed_sampling_replay=replay,
                     modulation=observations))
                 del p6, native_terms, fixed_terms
             del a0_p6, zero_p6, base_terms, images, targets
