@@ -77,8 +77,14 @@ def scaled_blend(multiplier, observations, meta=None, padded_shape=None):
             high_response=core.tensor_stats(high, mask, 'high_difference'),
             low_response=core.tensor_stats(low, mask, 'low_difference'),
             limit=core.tensor_stats(result['limit'], mask, 'gate_limit'),
-            logits=core.tensor_stats(result['logits'], mask, 'gate_logits'),
-            tanh_logits=core.tensor_stats(result['tanh_logits'], mask, 'tanh_logits'),
+            logits=core.tensor_stats(
+                result['logits'],
+                mask if mode == 'spatial' else None,
+                'gate_logits'),
+            tanh_logits=core.tensor_stats(
+                result['tanh_logits'],
+                mask if mode == 'spatial' else None,
+                'tanh_logits'),
             delta=core.tensor_stats(result['delta'], mask, 'gate_delta'),
             residual=core.residual_metrics(
                 legacy, result['high_residual'], result['low_residual'],
@@ -237,8 +243,34 @@ def compare_propagation(baseline, modulated, meta, padded_shape):
 
     collect(baseline, left)
     collect(modulated, right)
-    require(set(left) == set(right),
-            'Feature propagation hook paths or invocation counts changed')
+    missing = sorted(set(left) - set(right))
+    extra = sorted(set(right) - set(left))
+
+    if missing or extra:
+        baseline_calls = dict(
+            (name, len(calls)) for name, calls in baseline.items())
+        active_calls = dict(
+            (name, len(calls)) for name, calls in modulated.items())
+
+        modules = sorted(set(baseline_calls) | set(active_calls))
+        call_differences = {}
+        for module in modules:
+            a = baseline_calls.get(module, 0)
+            b = active_calls.get(module, 0)
+            if a != b:
+                call_differences[module] = {
+                    'baseline': a,
+                    'active': b
+                }
+
+        raise RuntimeError(
+            'Feature propagation mismatch details: '
+            'baseline_only_count={}, active_only_count={}, '
+            'baseline_only={}, active_only={}, call_differences={}'.format(
+                len(missing), len(extra),
+                missing[:40], extra[:40], call_differences))
+
+
     rows = []
     for name in sorted(left):
         first, second = left[name], right[name]

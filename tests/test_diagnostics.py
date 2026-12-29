@@ -20,7 +20,7 @@ def test_tensor_metrics_do_not_mutate_input():
 def test_disabled_recorder_has_no_side_effects(tmp_path):
     recorder = DiagnosticRecorder(str(tmp_path / "missing"), enabled=False, save_tensors=True)
     value = torch.randn(1, 3, 4, 4)
-    recorder.record_ahdr_step(1, value, value, value)
+    recorder.record_ahdr_step(1, value, value, value, value, value)
     assert recorder.flush() is None
     assert not (tmp_path / "missing").exists()
 
