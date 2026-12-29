@@ -57,6 +57,22 @@ def tensor_stats(value, mask=None, label='tensor'):
                 max=finite_number(flat.abs().max().item(), label + '/max_abs'))
 
 
+def valid_region_mask(feature, img_shape, padded_shape):
+    """Build an NCHW spatial mask from metadata ordered as (width, height)."""
+    require(torch.is_tensor(feature) and feature.dim() >= 2,
+            'Feature must have spatial dimensions')
+    width, height = map(int, img_shape[:2])
+    padded_h, padded_w = map(int, padded_shape)
+    require(0 < height <= padded_h and 0 < width <= padded_w,
+            'Invalid resized/padded image geometry')
+    h, w = feature.shape[-2:]
+    valid_h = int(math.ceil(float(height) * h / padded_h))
+    valid_w = int(math.ceil(float(width) * w / padded_w))
+    mask = torch.zeros((1, 1, h, w), dtype=torch.bool, device=feature.device)
+    mask[:, :, :valid_h, :valid_w] = True
+    return mask
+
+
 def frequency_responses(high, low):
     require(high.shape == low.shape and high.dim() == 4,
             'High/low tensors must be matching NCHW tensors')
