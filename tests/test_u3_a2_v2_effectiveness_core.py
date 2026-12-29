@@ -71,6 +71,25 @@ class CoreTests(unittest.TestCase):
         self.assertTrue(result['additive'])
         self.assertTrue(-1.0 <= result['cosine'] <= 1.0)
 
+    def test_gradient_report_distinguishes_zero_and_disconnected(self):
+        shared = torch.tensor([1.0, -2.0])
+        g5 = torch.tensor([1.0, -2.0])
+        g6 = torch.zeros(2)
+        report = core.gradient_report(g5, g6, shared)
+        self.assertEqual(report['states']['step5']['status'], 'connected_nonzero')
+        self.assertEqual(report['states']['step6']['status'], 'connected_zero')
+        self.assertTrue(report['additive'])
+        missing = core.gradient_report(None, g6, shared)
+        self.assertEqual(missing['states']['step5']['status'], 'disconnected')
+        self.assertIsNone(missing['decomposition'])
+
+    def test_gradient_report_marks_nonfinite_without_masking_it(self):
+        bad = torch.tensor([float('nan')])
+        good = torch.tensor([0.0])
+        report = core.gradient_report(bad, good, good)
+        self.assertEqual(report['states']['step5']['status'], 'nonfinite')
+        self.assertIsNone(report['decomposition'])
+
     def test_nonfinite_rejected(self):
         value = torch.tensor([1., float('nan')])
         with self.assertRaises(RuntimeError):
