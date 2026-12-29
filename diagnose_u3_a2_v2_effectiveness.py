@@ -296,12 +296,15 @@ def compare_propagation(baseline, modulated, meta, padded_shape):
     return rows
 
 
-def propagation_pass(teacher, images, metas, targets, multiplier, meta):
+def propagation_pass(teacher, images, metas, targets, multiplier, meta,
+                     sampling_reference=None):
+    """Run propagation with native RPN predictions and optionally fixed D1 sampling."""
     observations = []
     with propagation_hooks(teacher) as events:
         with torch.no_grad():
             p6 = render(teacher, images, targets, multiplier, observations, meta)
-            terms = freq.detection(teacher, images, metas, targets, p6)
+            terms, sampling_state = detector_pass(
+                teacher, images, metas, targets, p6, sampling_reference)
             losses = loss_numbers(terms)
     require(len(observations) == 2,
             'Propagation pass did not observe both late modulation steps')
@@ -314,7 +317,7 @@ def propagation_pass(teacher, images, metas, targets, multiplier, meta):
             and len(events['ahdr.cross_attn.scale1']) == 6
             and len(events['ahdr.decoder']) == 6,
             'Unexpected six-step AHDR invocation counts')
-    return events, losses, observations
+    return events, losses, observations, sampling_state
 
 
 def gradient_audit(teacher, images, metas, targets, meta, stage):
@@ -536,18 +539,32 @@ def run(args, root):
                 stage[0] = 'feature propagation ' + arm + ' ' + selected[index]
                 paired_rng = rng_state()
                 restore_rng(paired_rng)
-                baseline_events, baseline_losses, _ = propagation_pass(
+                baseline_events, baseline_losses, _, baseline_sampling = propagation_pass(
                     teacher, images, metas, targets, 0, meta)
                 restore_rng(paired_rng)
-                active_events, active_losses, observations = propagation_pass(
-                    teacher, images, metas, targets, None, meta)
+                active_events, active_losses, observations, active_sampling = propagation_pass(
+                    teacher, images, metas, targets, None, meta,
+                    sampling_reference=baseline_sampling)
                 propagation = compare_propagation(
                     baseline_events, active_events, meta, images.shape[-2:])
                 propagation_rows.append(dict(
                     id=selected[index], arm=arm, tensors=propagation,
                     baseline_losses=baseline_losses, modulated_losses=active_losses,
                     loss_delta=dict((key, active_losses[key] - baseline_losses[key])
-                                    for key in baseline_losses)))
+                                    for key in baseline_losses),
+                    fixed_sampling=dict(
+                        rpn_match_equal=torch.equal(
+                            baseline_sampling['rpn_match'], active_sampling['rpn_match']),
+                        rpn_labels_equal=torch.equal(
+                            baseline_sampling['rpn_labels'], active_sampling['rpn_labels']),
+                        rpn_samples_equal=all(torch.equal(x, y) for x, y in zip(
+                            baseline_sampling['rpn_samples'], active_sampling['rpn_samples'])),
+                        roi_match_equal=torch.equal(
+                            baseline_sampling['roi_match'], active_sampling['roi_match']),
+                        roi_labels_equal=torch.equal(
+                            baseline_sampling['roi_labels'], active_sampling['roi_labels']),
+                        roi_samples_equal=all(torch.equal(x, y) for x, y in zip(
+                            baseline_sampling['roi_samples'], active_sampling['roi_samples'])))))
                 for step_index, item in enumerate(observations):
                     modulation_rows.append(dict(
                         id=selected[index], arm=arm, step=step_index + 5,
@@ -561,7 +578,7 @@ def run(args, root):
                 require(a0.checksum(teacher, evaluation.GATE_PREFIX) ==
                         lineage['initial_teacher_sha256'],
                         'Frozen teacher changed during ' + arm)
-                del images, targets, baseline_events, active_events
+                del images, targets, baseline_events, active_events, baseline_sampling, active_sampling
                 if (index + 1) % 2 == 0:
                     write_json(os.path.join(root, 'modulation_metrics.json'), modulation_rows)
                     write_json(os.path.join(root, 'feature_propagation_metrics.json'),
