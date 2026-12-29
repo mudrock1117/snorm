@@ -121,8 +121,10 @@ Implemented in the second development increment:
 - Paired feature propagation capture for each arm and source image. The
   baseline uses multiplier k=0 and the intervention uses the checkpoint's
   native gate. Hooks record AHDR encoder/local-attention/cross-attention/
-  decoder invocations, the four backbone stages plus the
-  `back_norm_w_snorm` boundary, RPN internals and ROI internals.
+  decoder invocations, the four ResNet backbone stages plus the
+  `back_norm_w_snorm` boundary, RPN internals and ROI internals. The current
+  detector passes a single backbone feature tensor to RPN; no separate FPN
+  module is exposed in this path, so the report does not invent an FPN stage.
 - Per-tensor baseline/modulated RMS, delta RMS and relative delta RMS are
   recorded for floating activations; discrete tensors record exact equality
   and changed-element counts. AHDR call indices are mapped back to temporal
