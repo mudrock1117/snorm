@@ -53,7 +53,7 @@ def restore_rng(state):
 
 
 @contextmanager
-def scaled_blend(multiplier, observations):
+def scaled_blend(multiplier, observations, meta=None, padded_shape=None):
     """Scale only the V2 gate logits; restore the module function on all exits."""
     original = v2.blend
 
@@ -66,18 +66,28 @@ def scaled_blend(multiplier, observations):
         native_output = original(legacy, f0, f1, w0, w1, coefficients, mode, blur, kernel)
         require(torch.allclose(native_output, result['output'], atol=1e-6, rtol=1e-5),
                 'Diagnostic modulation does not match the V2 blend equation')
-        observations.append(dict(
+        mask = (valid_mask(legacy, meta, padded_shape)
+                if meta is not None and padded_shape is not None else None)
+        row = dict(
             multiplier=float(1.0 if multiplier is None else multiplier),
-            legacy_rms=core.tensor_stats(legacy, label='legacy')['rms'],
-            high_response=core.tensor_stats(high, label='high_difference')['rms'],
-            low_response=core.tensor_stats(low, label='low_difference')['rms'],
-            limit=core.tensor_stats(result['limit'], label='gate_limit'),
-            logits=core.tensor_stats(result['logits'], label='gate_logits'),
-            tanh_logits=core.tensor_stats(result['tanh_logits'], label='tanh_logits'),
-            delta=core.tensor_stats(result['delta'], label='gate_delta'),
+            legacy=core.tensor_stats(legacy, mask, 'legacy'),
+            high_response=core.tensor_stats(high, mask, 'high_difference'),
+            low_response=core.tensor_stats(low, mask, 'low_difference'),
+            limit=core.tensor_stats(result['limit'], mask, 'gate_limit'),
+            logits=core.tensor_stats(result['logits'], mask, 'gate_logits'),
+            tanh_logits=core.tensor_stats(result['tanh_logits'], mask, 'tanh_logits'),
+            delta=core.tensor_stats(result['delta'], mask, 'gate_delta'),
             residual=core.residual_metrics(
                 legacy, result['high_residual'], result['low_residual'],
-                result['combined_residual'])))
+                result['combined_residual'], mask))
+        if mode == 'spatial':
+            parts = core.spatial_contributions(coefficients, result['rh'], result['rl'])
+            row['spatial'] = dict(
+                bias=core.tensor_stats(parts['bias'], label='spatial_bias'),
+                high_term=core.tensor_stats(parts['high_response'], mask, 'spatial_high_term'),
+                low_term=core.tensor_stats(parts['low_response'], mask, 'spatial_low_term'),
+                spatial_std=core.tensor_stats(parts['spatial_std'], label='spatial_logit_std'))
+        observations.append(row)
         return native_output if multiplier is None else result['output']
 
     v2.blend = apply
@@ -87,14 +97,14 @@ def scaled_blend(multiplier, observations):
         v2.blend = original
 
 
-def render(teacher, images, targets, multiplier, observations):
+def render(teacher, images, targets, multiplier, observations, meta=None):
     from detection.modeling.HDR.OURS.OHDR import box_blur
 
     def run():
         return teacher.dist_prog(
             teacher.prev_norm(images), targets, stride=8, moe_mode=7)[0]
 
-    with scaled_blend(multiplier, observations):
+    with scaled_blend(multiplier, observations, meta, images.shape[-2:]):
         return v2.late_render(teacher.proj_norm, run, box_blur)
 
 
@@ -256,7 +266,7 @@ def run(args, root):
                 stage[0] = 'modulation ' + arm + ' ' + selected[index]
                 observations = []
                 with torch.no_grad():
-                    p6 = render(model.teacher, images, targets, None, observations)
+                    p6 = render(model.teacher, images, targets, None, observations, meta)
                 require(len(observations) == 2,
                         'Expected exactly Step5 and Step6 modulation observations')
                 for step_index, item in enumerate(observations):
@@ -301,7 +311,7 @@ def run(args, root):
                 a0_p6 = teacher.dist_prog(
                     teacher.prev_norm(images), targets, stride=8, moe_mode=7)[0]
                 zero_observations = []
-                zero_p6 = render(teacher, images, targets, 0, zero_observations)
+                zero_p6 = render(teacher, images, targets, 0, zero_observations, meta)
             require(torch.allclose(a0_p6, zero_p6, atol=1e-6, rtol=1e-5),
                     'k=0 does not match A0 forward')
             with torch.no_grad():
@@ -313,7 +323,7 @@ def run(args, root):
                 restore_rng(rng)
                 observations = []
                 with torch.no_grad():
-                    p6 = render(teacher, images, targets, multiplier, observations)
+                    p6 = render(teacher, images, targets, multiplier, observations, meta)
                     native_terms, native_state = detector_pass(
                         teacher, images, metas, targets, p6)
                     native_losses = loss_numbers(native_terms)
@@ -325,7 +335,7 @@ def run(args, root):
                     native_observations = []
                     restore_rng(rng)
                     with torch.no_grad():
-                        native_p6 = render(teacher, images, targets, None, native_observations)
+                        native_p6 = render(teacher, images, targets, None, native_observations, meta)
                     require(torch.allclose(p6, native_p6, atol=1e-6, rtol=1e-5),
                             'k=1 differs from native V2 forward')
                     del native_p6
