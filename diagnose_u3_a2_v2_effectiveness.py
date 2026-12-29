@@ -246,6 +246,8 @@ def compare_propagation(baseline, modulated, meta, padded_shape):
             item['branch'] = 'x0' if call_index % 2 == 0 else 'x1'
         elif module.startswith('ahdr.cross_attn.') or module == 'ahdr.decoder':
             item['ahdr_step'] = call_index + 1
+        require(first.dtype == second.dtype,
+                'Feature propagation dtype changed: ' + name)
         same_shape = first.shape == second.shape
         item['shape_equal'] = bool(same_shape)
         if not same_shape and not (module.startswith('rpn') or module.startswith('roi')):
