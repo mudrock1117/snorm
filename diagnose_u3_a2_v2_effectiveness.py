@@ -720,14 +720,17 @@ def run(args, root):
         torch.cuda.empty_cache()
         summary = dict(
             stage=args.stage, samples=len(selected[:STAGES[args.stage]]),
+            d1_fixed_sample_count=8,
+            additional_source_sample_count=max(0, len(selected[:STAGES[args.stage]]) - 8),
             modulation_rows=len(modulation_rows), propagation_rows=len(propagation_rows),
             gradient_rows=len(gradient_rows), scale_rows=len(scale_rows),
+            scale_sweep_sample_count=min(8, STAGES[args.stage]),
             arms=list(v2.MODES), multipliers=list(FACTORS),
             scientific_support='UNASSESSED',
             engineering_status='PARTIAL_NOT_ACCEPTED',
             not_implemented=[
-                'full 32-image multiplier sweep (the current sweep is the first eight fixed-gradient images)',
-                'full source cohort and fixed-sampling manifest parity with an approved D1 run'])
+                'complete engineering acceptance and required output-file/metric manifest checks',
+                'runtime validation in the repository Python 3.6 / PyTorch 1.9.1 / CUDA environment'])
         write_json(os.path.join(root, 'summary.json'), summary)
         with open(os.path.join(root, 'summary.txt'), 'w') as stream:
             stream.write(json.dumps(summary, sort_keys=True, indent=2) + '\n')
