@@ -264,10 +264,17 @@ def compare_propagation(baseline, modulated, meta, padded_shape):
             rows.append(item)
             continue
         if first.is_floating_point() or first.is_complex():
+            # ROI tensors may be pooled/cropped to proposal coordinates (for
+            # example 7x7), so their spatial axes are not image-grid axes.
+            # Applying the padding mask there would silently discard valid
+            # proposal content. Keep ROI summaries unmasked.
+            image_grid_tensor = not module.startswith('roi')
             mask_a = (valid_mask(first, meta, padded_shape)
-                      if first.dim() == 4 and first.shape[0] == 1 else None)
+                      if image_grid_tensor and first.dim() == 4
+                      and first.shape[0] == 1 else None)
             mask_b = (valid_mask(second, meta, padded_shape)
-                      if second.dim() == 4 and second.shape[0] == 1 else None)
+                      if image_grid_tensor and second.dim() == 4
+                      and second.shape[0] == 1 else None)
             base_stats = core.tensor_moments(first.float(), mask_a, name + '/baseline')
             active_stats = core.tensor_moments(second.float(), mask_b, name + '/modulated')
             item.update(baseline_rms=base_stats['rms'],
