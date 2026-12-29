@@ -141,6 +141,35 @@ def spatial_contributions(coefficients, high_response, low_response):
                     dim=2, unbiased=False))
 
 
+def gradient_status(gradient, label):
+    """Classify a requested autograd result without conflating zero and unused."""
+    if gradient is None:
+        return dict(status='disconnected', shape=None, rms=None, norm=None)
+    require(torch.is_tensor(gradient), label + ' is not a tensor')
+    shape = list(gradient.shape)
+    if not torch.isfinite(gradient).all().item():
+        return dict(status='nonfinite', shape=shape, rms=None, norm=None)
+    value = gradient.detach().float()
+    rms = finite_number(value.pow(2).mean().sqrt().item(), label + '/rms')
+    norm = finite_number(value.norm().item(), label + '/norm')
+    status = 'connected_zero' if not torch.count_nonzero(value).item() else 'connected_nonzero'
+    return dict(status=status, shape=shape, rms=rms, norm=norm)
+
+
+def gradient_report(g5, g6, shared, atol=1e-7, rtol=1e-5):
+    """Return connectivity classifications and decomposition when defined."""
+    states = dict(
+        step5=gradient_status(g5, 'step5'),
+        step6=gradient_status(g6, 'step6'),
+        shared=gradient_status(shared, 'shared'))
+    if any(item['status'] in ('disconnected', 'nonfinite') for item in states.values()):
+        return dict(states=states, decomposition=None,
+                    additive=None, reason='gradient connectivity or finiteness unresolved')
+    result = gradient_decomposition(g5, g6, shared, atol=atol, rtol=rtol)
+    return dict(states=states, decomposition=result,
+                additive=result['additive'], reason=None)
+
+
 def gradient_decomposition(g5, g6, shared, atol=1e-7, rtol=1e-5):
     """Check per-element gradient additivity and report conflict/cancellation."""
     for name, grad in (('g5', g5), ('g6', g6), ('shared', shared)):
