@@ -1,19 +1,13 @@
-"""Run the project's original A5-0 Baseline evaluator on the full Fog/Night sets.
-
-No optimizer or training entry is called: the existing training launcher is
-invoked only with --test-only and the immutable formal A5-0 + external A4 ASAN
-checkpoints. Predictions are dumped by the existing evaluation engine.
-"""
-from __future__ import print_function
-
+"""U1 identity-only full Fog/Night inference and audited error analysis."""
 import argparse
-import hashlib
 import json
 import os
 import re
-import shutil
 import subprocess
 import sys
+
+from analyze_u3_a2_baseline_errors import DOMAINS, sha256_file, write_json
+import u3_a2_baseline_error_analysis as core
 
 
 DEFAULT_CONFIG = (
@@ -21,308 +15,196 @@ DEFAULT_CONFIG = (
     'domain_det_s0_moe_bn_color_train800_test800.yaml')
 DEFAULT_CHECKPOINT = (
     'debug/city_2_foggy/ASAN_A5_DetRefine_sourceonly/a5_epoch_01.pth')
-DEFAULT_ASAN = (
-    'debug/city_2_foggy/'
-    'ASAN_A4_AHDRResidual_sourceonly_ddp3/asan_epoch_01.pth')
-TRAIN_EVALUATOR = 'train_single_c2f_bn_color_0112_render_ahdr.py'
-DOMAINS = ('bdd_daytime_fog_test', 'bdd_night_sun_test')
+
+ROOT = 'debug/city_2_foggy/U3_AHDR_FogNight_ErrorAnalysis'
+SETTINGS = {
+    'SNORM_EXPERIMENT': 'ASAN_A0', 'SNORM_INPUT_NORMALIZER': 'identity',
+    'SNORM_STEPS': '6', 'SNORM_RES_W': '0.6', 'SNORM_STEP6_SRC': '5',
+    'SNORM_EMA': '0.85', 'SNORM_ABLATION': 'full', 'SNORM_KERNEL_MODE': 'default',
+}
 
 
-def sha256_file(path):
-    digest = hashlib.sha256()
-    with open(path, 'rb') as stream:
-        for block in iter(lambda: stream.read(1024 * 1024), b''):
-            digest.update(block)
-    return digest.hexdigest()
+def verify_identity(manifest, checkpoint, config):
+    if os.path.basename(checkpoint) != os.path.basename(DEFAULT_CHECKPOINT):
+        raise RuntimeError('Expected the U1 A5-0 epoch 01 filename')
+    if manifest.get('baseline') != 'U1_AHDR_ONLY' or manifest.get('settings') != SETTINGS:
+        raise RuntimeError('Unverified U1 identity or six-step configuration')
+    for key, path in [('checkpoint', checkpoint), ('config', config)]:
+        expected = manifest.get(key + '_sha256', '')
+        if not re.fullmatch('[0-9a-f]{64}', expected) or sha256_file(path) != expected:
+            raise RuntimeError('Missing or mismatched trusted SHA256: ' + key)
 
 
-def write_json(path, value):
-    with open(path, 'w') as stream:
-        json.dump(value, stream, indent=2, sort_keys=True)
-        stream.write('\n')
+def verify_cache(directory, provenance, identity):
+    if provenance.get('identity') != identity or provenance.get('status') != 'U1_EVALUATED':
+        raise RuntimeError('Not a completed U1 evaluation for this checkpoint/config')
+    for alias, name in DOMAINS:
+        path = os.path.join(directory, 'predictions', 'u1_' + name + '_predictions.pkl')
+        info = provenance['domains'][alias]
+        if info['dataset_name'] != name or sha256_file(path) != info['prediction_sha256']:
+            raise RuntimeError('Prediction cache provenance mismatch: ' + name)
 
 
-def _prediction_paths(directory):
-    return dict(
-        fog=os.path.join(directory, 'baseline_bdd_daytime_fog_test_predictions.pkl'),
-        night=os.path.join(directory, 'baseline_bdd_night_sun_test_predictions.pkl'))
+def new_run(root, run_id):
+    if not re.fullmatch('[a-zA-Z0-9_-]+', run_id):
+        raise ValueError('Unsafe run ID')
+    directory = os.path.join(root, run_id)
+    os.makedirs(directory, exist_ok=False)
+    return directory
 
 
-def _evaluation_environment(prediction_dir, asan_checkpoint):
-    env = dict(os.environ)
-    # Remove inherited experiment/ablation switches. Re-add only the audited
-    # formal A5-0 inference settings and the read-only prediction dump switch.
-    for key in list(env):
-        if key.startswith('SNORM_') or key.startswith('_SNORM_'):
-            env.pop(key)
-    for key in ('WORLD_SIZE', 'RANK', 'LOCAL_RANK',
-                'MASTER_ADDR', 'MASTER_PORT'):
-        env.pop(key, None)
-    env.update({
-        'SNORM_EXPERIMENT': 'ASAN_A0',
-        'SNORM_INPUT_NORMALIZER': 'asan',
-        'SNORM_STEPS': '6',
-        'SNORM_RES_W': '0.6',
-        'SNORM_STEP6_SRC': '5',
-        'SNORM_EMA': '0.85',
-        'SNORM_ABLATION': 'full',
-        'SNORM_KERNEL_MODE': 'default',
-        'SNORM_ASAN_CHECKPOINT': os.path.abspath(asan_checkpoint),
-        'SNORM_DUMP_EVAL_PREDICTIONS': '1',
-        'SNORM_DUMP_EVAL_PREDICTIONS_DIR': os.path.abspath(prediction_dir),
-        'SNORM_DUMP_EVAL_PREDICTIONS_TAG': 'baseline',
-        'SNORM_ERROR_AUDIT': '0',
-        'SNORM_DEBUG_DET': '0',
-    })
-    return env
+def load_u1(teacher, checkpoint, a0):
+    norm = teacher.proj_norm
+    if (norm._input_normalizer != 'identity' or norm.asan is not None
+            or norm._d4_enabled or hasattr(norm, 'frequency_gate')):
+        raise RuntimeError('Expected U1 identity without ASAN, D4 or frequency gate')
+    if not checkpoint.get('a5_detector_refinement') or checkpoint.get(
+            'a5_experiment') != 'ASAN_A5_DET_REFINE':
+        raise RuntimeError('Expected A5-0 only')
+    teacher_state = {}
+    excluded = []
+    for key, tensor in checkpoint['model'].items():
+        name = key[7:] if key.startswith('module.') else key
+        if not name.startswith('teacher.'):
+            continue
+        name = name[len('teacher.'):]
+        if name.startswith('proj_norm.asan.'):
+            excluded.append(name)
+            continue
+        if name in teacher_state:
+            raise RuntimeError('Duplicate teacher key: ' + name)
+        teacher_state[name] = tensor
+    for prefix in ('backbone_0.', 'backbone_1.', 'backbone_2.', 'backbone_3.',
+                   'rpn_norm.', 'box_head_norm.', 'proj_norm.render_net.'):
+        if not any(key.startswith(prefix) for key in teacher_state):
+            raise RuntimeError('Missing A5-0 component: ' + prefix)
+    a0.checked_state(teacher, teacher_state)
+    return dict(teacher_sha256=a0.checksum(teacher), renderer_sha256=a0.checksum(norm.render_net),
+                excluded_asan_keys=excluded, asan_loaded=False, teacher_keys=len(teacher_state))
+
+
+def torch_ready_for_u1():
+    return (os.environ.get('WORLD_SIZE', '1') == '1'
+            and os.environ.get('RANK', '0') == '0'
+            and os.environ.get('CUDA_VISIBLE_DEVICES', '').isdigit())
+
+
+def infer(args, directory, identity):
+    import eval_u3_a0_detection as g2
+    import train_u3_a0_detection_finetune as a0
+    if a0.SETTINGS != SETTINGS or any(k.startswith(('SNORM_', '_SNORM_')) for k in os.environ):
+        raise RuntimeError('Use a clean environment with the audited U1 settings')
+    if not torch_ready_for_u1():
+        raise RuntimeError('One process and PCI-visible evaluation device required')
+    g2.authorize()
+    import torch
+    backend = a0.configure_numeric_backend(torch, True)
+    from detection.config import cfg
+    from detection.data.build import DATASETS, build_data_loaders
+    from detection.engine import eval as engine
+    from detection.modeling.build import build_detectors
+
+    if torch.cuda.device_count() != 1:
+        raise RuntimeError('Expose one GPU only')
+    cfg.merge_from_file(args.config_file)
+    # U1's two test-only commands override just TESTS. No other YAML overrides.
+    cfg.merge_from_list(['DATASETS.TESTS', repr(list(g2.DOMAINS))])
+    cfg.freeze()
+    if tuple(cfg.DATASETS.TESTS) != g2.DOMAINS or 'voc' not in cfg.TEST.EVAL_TYPES or cfg.MODEL.MASK_ON:
+        raise RuntimeError('Expected the complete U1 VOC test protocol')
+    for key in ('C1_SOURCE_DIVERSIFICATION', 'SELECTIVE_AHDR', 'B2_OBJECT_AWARE',
+                'C2_STRUCTURE_GUIDANCE', 'C3_DETECTION_BENEFIT',
+                'C3V2_DETECTION_SEMANTIC_BENEFIT'):
+        if getattr(cfg, key).ENABLED:
+            raise RuntimeError('Conflicting experiment: ' + key)
+    print('[U1] identity, ASAN absent, authorized settings:', SETTINGS, flush=True)
+    torch.manual_seed(0)
+    model = build_detectors(cfg).eval()
+    checkpoint = torch.load(args.checkpoint, map_location='cpu')
+    audit = load_u1(model.teacher, checkpoint, a0)
+    del checkpoint
+    verify_identity(identity, args.checkpoint, args.config_file)
+    audit.update(identity=identity, checkpoint=os.path.abspath(args.checkpoint),
+                 settings=dict(SETTINGS), renderer='teacher.proj_norm.render_net',
+                 input_normalizer=model.teacher.proj_norm._input_normalizer, checkpoint_sha256=sha256_file(args.checkpoint),
+                 config_sha256=sha256_file(args.config_file), asan_checkpoint=None)
+    write_json(os.path.join(directory, 'checkpoint_audit.json'), audit)
+    device = torch.device('cuda:0')
+    model.to(device).eval().requires_grad_(False)
+    loaders = build_data_loaders(list(g2.DOMAINS), transforms=cfg.INPUT.TRANSFORMS_TEST,
+                                 is_train=False, distributed=False, num_workers=0)
+    if tuple(x.dataset.dataset_name for x in loaders) != g2.DOMAINS:
+        raise RuntimeError('Wrong loader order')
+    dumps = os.path.abspath(os.path.join(directory, 'predictions'))
+    os.makedirs(dumps)
+    os.environ.update(SNORM_DUMP_EVAL_PREDICTIONS='1',
+                      SNORM_DUMP_EVAL_PREDICTIONS_DIR=dumps,
+                      SNORM_DUMP_EVAL_PREDICTIONS_TAG='u1')
+    domains = {}
+    for loader in loaders:
+        core.check_classes(loader.dataset)
+        core.ids_digest(loader.dataset.ids)
+    for (alias, name), loader in zip(DOMAINS, loaders):
+        dataset = loader.dataset
+        if len(dataset.ids) != len(dataset):
+            raise RuntimeError('Invalid split IDs')
+        record = dict(DATASETS[name])
+        if not os.path.isdir(record['root']):
+            raise RuntimeError('Missing registered dataset root: ' + record['root'])
+        if record['split'] != ('train' if alias == 'fog' else 'test'):
+            raise RuntimeError('Unexpected split: ' + name)
+        print('[U1]', name, record, len(dataset), flush=True)
+        with torch.no_grad():
+            result = g2.evaluate_domain(engine, model, loader, device, directory)
+        if a0.checksum(model.teacher) != audit['teacher_sha256']:
+            raise RuntimeError('Teacher state changed')
+        path = os.path.join(dumps, 'u1_' + name + '_predictions.pkl')
+        domains[alias] = dict(dataset_name=name, registration=record, voc=result,
+                              ids_sha256=core.ids_digest(dataset.ids),
+                              prediction_sha256=sha256_file(path))
+    verify_identity(identity, args.checkpoint, args.config_file)
+    return dict(status='U1_EVALUATED', identity=identity, domains=domains,
+                checkpoint_audit_sha256=sha256_file(os.path.join(directory, 'checkpoint_audit.json')),
+                git_sha=subprocess.check_output(['git', 'rev-parse', 'HEAD']).decode().strip(),
+                backend=backend, config=cfg.dump(), gpu=torch.cuda.get_device_name(0),
+                command=sys.argv, training=False, external_asan=False)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--run-id', required=True)
+    parser.add_argument('--manifest', required=True, help='Independently verified U1 reference JSON')
     parser.add_argument('--config-file', default=DEFAULT_CONFIG)
     parser.add_argument('--checkpoint', default=DEFAULT_CHECKPOINT)
-    parser.add_argument('--asan-checkpoint', default=DEFAULT_ASAN)
-    parser.add_argument('--output-root', default=(
-        'debug/city_2_foggy/U3_A2_Baseline_ErrorAnalysis'))
-    parser.add_argument('--reuse-predictions-dir', default='')
-    parser.add_argument('--low-confidence-threshold', type=float, default=0.5)
-    parser.add_argument('--low-light-threshold', type=float, default=60.0)
-    parser.add_argument('--low-contrast-threshold', type=float, default=40.0)
+    parser.add_argument('--output-root', default=ROOT)
+    parser.add_argument('--confirm-full-eval', action='store_true')
     args = parser.parse_args()
-
-    if not args.run_id or any(char not in
-                              'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-'
-                              for char in args.run_id):
-        raise ValueError('run-id must contain only letters, digits, underscore or hyphen')
-    for path in (args.config_file, args.checkpoint, args.asan_checkpoint):
-        if not os.path.isfile(path):
-            raise IOError('Required Baseline artifact is missing: ' + path)
-    if not os.path.isfile(TRAIN_EVALUATOR):
-        raise IOError('Original project evaluator is missing: ' + TRAIN_EVALUATOR)
-
-    output = os.path.join(args.output_root, args.run_id)
-    if os.path.exists(output):
-        raise RuntimeError('Refusing to overwrite existing run directory: ' + output)
-    os.makedirs(output)
-    prediction_dir = os.path.join(output, 'predictions')
-    evaluation_dir = os.path.join(output, 'evaluation')
-    os.makedirs(prediction_dir)
-    os.makedirs(evaluation_dir)
-
-    checkpoint_sha = sha256_file(args.checkpoint)
-    asan_sha = sha256_file(args.asan_checkpoint)
-    config_sha = sha256_file(args.config_file)
-    from detection.config import cfg
-    cfg.merge_from_file(args.config_file)
-    cfg.freeze()
-    if tuple(cfg.DATASETS.TESTS) != DOMAINS:
-        raise RuntimeError('Baseline config TESTS must be exactly %r, got %r' % (
-            DOMAINS, tuple(cfg.DATASETS.TESTS)))
-    if 'voc' not in cfg.TEST.EVAL_TYPES or cfg.MODEL.MASK_ON:
-        raise RuntimeError('Baseline config must use VOC evaluation and box detection only')
-    git_sha = subprocess.check_output(
-        ['git', 'rev-parse', 'HEAD']).decode('ascii').strip()
-
-    if args.reuse_predictions_dir:
-        source_paths = _prediction_paths(args.reuse_predictions_dir)
-        target_paths = _prediction_paths(prediction_dir)
-        for domain in ('fog', 'night'):
-            source = source_paths[domain]
-            if not os.path.isfile(source):
-                raise IOError('Missing reusable full prediction dump: ' + source)
-            shutil.copy2(source, target_paths[domain])
-        evaluation_mode = 'reused_existing_full_prediction_dumps'
-        command = None
-    else:
-        command = [
-            sys.executable, TRAIN_EVALUATOR,
-            '--config-file', os.path.abspath(args.config_file),
-            '--resume', os.path.abspath(args.checkpoint),
-            '--test-only',
-            'WORK_DIR', os.path.abspath(evaluation_dir),
-        ]
-        env = _evaluation_environment(prediction_dir, args.asan_checkpoint)
-        log_path = os.path.join(output, 'evaluation.log')
-        print('[BASELINE] Starting original evaluator in --test-only mode')
-        print('[BASELINE] Command: ' + ' '.join(command))
-        with open(log_path, 'w') as log_stream:
-            subprocess.check_call(
-                command, stdout=log_stream, stderr=subprocess.STDOUT, env=env)
-        evaluation_mode = 'original_project_full_test_evaluation'
-        for domain, path in _prediction_paths(prediction_dir).items():
-            if not os.path.isfile(path):
-                raise RuntimeError(
-                    'Evaluator finished without a full prediction dump for '
-                    + domain + ': ' + path)
-    if sha256_file(args.checkpoint) != checkpoint_sha:
-        raise RuntimeError('Baseline checkpoint changed during evaluation')
-    if sha256_file(args.asan_checkpoint) != asan_sha:
-        raise RuntimeError('External ASAN checkpoint changed during evaluation')
-    if sha256_file(args.config_file) != config_sha:
-        raise RuntimeError('Baseline config changed during evaluation')
-
-    prediction_paths = _prediction_paths(prediction_dir)
-    for domain in ('fog', 'night'):
-        if not os.path.isfile(prediction_paths[domain]):
-            raise IOError('Missing prediction dump for ' + domain)
-
-    analysis_command = [
-        sys.executable, 'analyze_u3_a2_baseline_errors.py',
-        '--config-file', os.path.abspath(args.config_file),
-        '--fog-predictions', os.path.abspath(prediction_paths['fog']),
-        '--night-predictions', os.path.abspath(prediction_paths['night']),
-        '--output', os.path.abspath(output),
-        '--low-confidence-threshold', str(args.low_confidence_threshold),
-        '--low-light-threshold', str(args.low_light_threshold),
-        '--low-contrast-threshold', str(args.low_contrast_threshold),
-    ]
-    analysis_log = os.path.join(output, 'analysis.log')
-    with open(analysis_log, 'w') as log_stream:
-        subprocess.check_call(
-            analysis_command, stdout=log_stream,
-            stderr=subprocess.STDOUT)
-
-    ap_parity = {}
-    if args.reuse_predictions_dir:
-        ap_parity['status'] = 'NOT_CHECKED_REUSED_PREDICTIONS'
-    else:
-        for alias, dataset_name in (('fog', DOMAINS[0]), ('night', DOMAINS[1])):
-            result_dir = os.path.join(
-                evaluation_dir, 'ASAN_A0', 'evaluations', dataset_name)
-            result_files = sorted(
-                name for name in os.listdir(result_dir)
-                if name.startswith('voc_result_') and name.endswith('.txt'))
-            if not result_files:
-                raise RuntimeError('Original evaluator VOC result file missing: ' + result_dir)
-            result_path = os.path.join(result_dir, result_files[-1])
-            with open(result_path) as stream:
-                result_text = stream.read()
-            match = re.search(r'mAP:\s*([0-9]+(?:\.[0-9]+)?)', result_text)
-            if match is None:
-                raise RuntimeError('Cannot parse original evaluator mAP: ' + result_path)
-            original_map = float(match.group(1))
-            original_class_ap = {}
-            for line in result_text.splitlines():
-                class_match = re.match(
-                    r'^(.+?)\s*:\s*AP:\s*([0-9]+(?:\.[0-9]+)?)',
-                    line)
-                if class_match:
-                    original_class_ap[class_match.group(1).strip()] = float(
-                        class_match.group(2))
-            summary_path = os.path.join(
-                output, alias, 'metrics', alias + '_error_summary.json')
-            with open(summary_path) as stream:
-                analyzed = json.load(stream)
-            analyzed_map = float(analyzed['overall']['mAP'])
-            difference = abs(original_map - analyzed_map)
-            if difference > 0.000051:
-                raise RuntimeError(
-                    'Recomputed VOC mAP differs from original evaluator: %s %.8f vs %.8f'
-                    % (alias, original_map, analyzed_map))
-            class_parity = {}
-            for class_name, item in analyzed['per_class'].items():
-                if item.get('ap') is None or not item.get('is_use', True):
-                    continue
-                if class_name not in original_class_ap:
-                    raise RuntimeError(
-                        'Original VOC result lacks class AP for %s/%s'
-                        % (alias, class_name))
-                class_difference = abs(
-                    original_class_ap[class_name] - float(item['ap']))
-                if class_difference > 0.000051:
-                    raise RuntimeError(
-                        'Per-class VOC AP mismatch %s/%s: %.8f vs %.8f'
-                        % (alias, class_name,
-                           original_class_ap[class_name], float(item['ap'])))
-                class_parity[class_name] = {
-                    'original_rounded_4dp': original_class_ap[class_name],
-                    'recomputed': float(item['ap']),
-                    'absolute_difference': class_difference,
-                }
-            ap_parity[alias] = {
-                'original_evaluator_mAP_rounded_4dp': original_map,
-                'recomputed_full_precision_mAP': analyzed_map,
-                'absolute_difference': difference,
-                'tolerance': 0.000051,
-                'per_class': class_parity,
-                'result_file': result_path,
-            }
-    if sha256_file(args.config_file) != config_sha:
-        raise RuntimeError('Baseline config changed during analysis')
-    if sha256_file(args.checkpoint) != checkpoint_sha:
-        raise RuntimeError('Baseline checkpoint changed during analysis')
-    if sha256_file(args.asan_checkpoint) != asan_sha:
-        raise RuntimeError('External ASAN checkpoint changed during analysis')
-
-    if args.reuse_predictions_dir:
-        warning = (
-            '\n\n> Prediction cache identity is UNVERIFIED_REUSED_CACHE. '
-            'The cache SHA256 is recorded, but the cache cannot be attributed '
-            'to the supplied Baseline checkpoint without an external manifest.\n')
-        for report_path in (
-                os.path.join(output, 'final_error_analysis_report.md'),
-                os.path.join(output, 'final_report',
-                             'final_error_analysis_report.md')):
-            with open(report_path, 'a') as stream:
-                stream.write(warning)
-
-    provenance_path = os.path.join(output, 'provenance.json')
-    with open(provenance_path) as stream:
-        provenance = json.load(stream)
-    if sha256_file(args.checkpoint) != checkpoint_sha:
-        raise RuntimeError('Baseline checkpoint changed during analysis')
-    if sha256_file(args.asan_checkpoint) != asan_sha:
-        raise RuntimeError('External ASAN checkpoint changed during analysis')
-    provenance.update({
-        'baseline_identity': 'A5-0 formal Baseline + external A4 ASAN',
-        'checkpoint': os.path.abspath(args.checkpoint),
-        'checkpoint_sha256': checkpoint_sha,
-        'asan_checkpoint': os.path.abspath(args.asan_checkpoint),
-        'asan_checkpoint_sha256': asan_sha,
-        'config_file_sha256': config_sha,
-        'git_sha': git_sha,
-        'evaluation_mode': evaluation_mode,
-        'prediction_identity_status': (
-            'VERIFIED_CURRENT_RUN'
-            if not args.reuse_predictions_dir else 'UNVERIFIED_REUSED_CACHE'),
-        'voc_ap_parity': ap_parity,
-        'evaluation_command': command,
-        'formal_evaluator': TRAIN_EVALUATOR,
-        'formal_evaluation_switches': {
-            'SNORM_EXPERIMENT': 'ASAN_A0',
-            'SNORM_INPUT_NORMALIZER': 'asan',
-            'SNORM_STEPS': '6', 'SNORM_RES_W': '0.6',
-            'SNORM_STEP6_SRC': '5', 'SNORM_EMA': '0.85',
-            'SNORM_ABLATION': 'full', 'SNORM_KERNEL_MODE': 'default',
-        },
-        'prediction_dumps': {
-            name: {
-                'path': os.path.abspath(path),
-                'sha256': sha256_file(path),
-            }
-            for name, path in prediction_paths.items()
-        },
-        'training_started': False,
-        'checkpoint_modified': False,
-    })
-    write_json(provenance_path, provenance)
-    audit = {
-        'baseline_checkpoint_sha256': checkpoint_sha,
-        'external_asan_checkpoint_sha256': asan_sha,
-        'config_sha256': config_sha,
-        'checkpoint_files_modified': False,
-        'training_started': False,
-        'evaluation_mode': evaluation_mode,
-        'prediction_identity_status': (
-            'VERIFIED_CURRENT_RUN'
-            if not args.reuse_predictions_dir else 'UNVERIFIED_REUSED_CACHE'),
-        'checkpoint_immutability_verified': True,
-        'config_immutability_verified': True,
-        'voc_ap_parity': ap_parity,
-    }
-    write_json(os.path.join(output, 'checkpoint_audit.json'), audit)
-    print('[BASELINE ERROR ANALYSIS COMPLETE] ' + os.path.abspath(output))
+    with open(args.manifest) as stream:
+        identity = json.load(stream)
+    verify_identity(identity, args.checkpoint, args.config_file)
+    if not args.confirm_full_eval:
+        parser.error('Explicit --confirm-full-eval required after checking U1 artifacts')
+    if subprocess.check_output(['git', 'status', '--porcelain', '--untracked-files=no']).strip():
+        raise RuntimeError('Use a clean, committed source checkout')
+    directory = new_run(args.output_root, args.run_id)
+    from contextlib import redirect_stderr, redirect_stdout
+    import traceback
+    with open(os.path.join(directory, 'evaluation.log'), 'x', buffering=1) as log:
+        with redirect_stdout(log), redirect_stderr(log):
+            try:
+                provenance = infer(args, directory, identity)
+                provenance['manifest_sha256'] = sha256_file(args.manifest)
+                provenance['run_id'] = args.run_id
+                verify_cache(directory, provenance, identity)
+                write_json(os.path.join(directory, 'provenance.json'), provenance)
+            except Exception:
+                traceback.print_exc()
+                raise
+    # Release all GPU allocations before the full-resolution CPU pass.
+    os.environ['CUDA_VISIBLE_DEVICES'] = ''
+    os.execv(sys.executable, [sys.executable, 'analyze_u3_a2_baseline_errors.py',
+                             '--run-dir', directory, '--config-file', args.config_file,
+                             '--checkpoint', args.checkpoint, '--manifest', args.manifest])
 
 
 if __name__ == '__main__':

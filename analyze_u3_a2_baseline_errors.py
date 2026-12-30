@@ -1,4 +1,4 @@
-"""Analyze complete U3-A2 Baseline prediction dumps for Fog and Night."""
+"""Analyze complete U1 AHDR-only prediction dumps for Fog and Night."""
 from __future__ import division
 
 import argparse
@@ -7,7 +7,6 @@ import hashlib
 import json
 import os
 import pickle
-import shutil
 import subprocess
 import xml.etree.ElementTree as ET
 from collections import defaultdict
@@ -40,7 +39,7 @@ def write_json(path, value):
     parent = os.path.dirname(path)
     if parent and not os.path.isdir(parent):
         os.makedirs(parent)
-    with open(path, 'w') as stream:
+    with open(path, 'w', encoding='utf-8', newline='') as stream:
         json.dump(value, stream, indent=2, sort_keys=True, allow_nan=False)
         stream.write('\n')
 
@@ -49,7 +48,7 @@ def write_csv(path, rows, fields):
     parent = os.path.dirname(path)
     if parent and not os.path.isdir(parent):
         os.makedirs(parent)
-    with open(path, 'w') as stream:
+    with open(path, 'w', encoding='utf-8', newline='') as stream:
         writer = csv.DictWriter(stream, fieldnames=fields)
         writer.writeheader()
         for row in rows:
@@ -64,6 +63,8 @@ def _array(value, dtype=None):
 
 def _image_path(dataset, img_info, root):
     name = img_info.get('file_name', '')
+    if not name:
+        raise RuntimeError('Missing GT image filename')
     if os.path.isabs(name):
         return name
     base = getattr(dataset, 'images_dir', None)
@@ -77,7 +78,8 @@ def _image_path(dataset, img_info, root):
     return os.path.join(root, name)
 
 
-def _xml_attributes(root, image_id, object_count):
+def _xml_attributes(root, image_id, boxes, labels, dataset):
+    object_count = len(boxes)
     path = os.path.join(root, 'Annotations', str(image_id) + '.xml')
     if not os.path.isfile(path):
         return None, path
@@ -85,18 +87,28 @@ def _xml_attributes(root, image_id, object_count):
         objects = ET.parse(path).getroot().findall('object')
         if len(objects) != object_count:
             return None, path
-        values = []
-        for obj in objects:
+        values, seen = [], []
+        for index, obj in enumerate(objects):
+            # Reject any ambiguity about ordering, class or coordinate convention.
+            if core.canonical(obj.findtext('name')) != _class_name(dataset, labels[index]):
+                return None, path
+            coords = [float(obj.findtext('bndbox/' + k)) for k in
+                      ('xmin', 'ymin', 'xmax', 'ymax')]
+            if not np.array_equal(coords, boxes[index]) or coords in seen:
+                return None, path
+            seen.append(coords)
             occ = obj.findtext('occluded')
             trunc = obj.findtext('truncated')
             difficult = obj.findtext('difficult')
+            if any(flag not in (None, '0', '1') for flag in (occ, trunc, difficult)):
+                return None, path
             values.append({
                 'occluded': None if occ is None else bool(int(float(occ))),
                 'truncated': None if trunc is None else bool(int(float(trunc))),
                 'difficult': None if difficult is None else bool(int(float(difficult))),
             })
         return values, path
-    except (IOError, ValueError, ET.ParseError):
+    except (IOError, TypeError, ValueError, OverflowError, ET.ParseError):
         return None, path
 
 
@@ -119,7 +131,7 @@ def _class_name(dataset, label):
     label = int(label)
     names = getattr(dataset, 'CLASSES', ())
     if 0 <= label < len(names):
-        return str(names[label])
+        return core.canonical(names[label])
     return str(label)
 
 
@@ -175,7 +187,6 @@ def _draw_case(dataset, record, output_dir):
     os.makedirs(output_dir)
     with Image.open(record['image_path']) as source:
         original = source.convert('RGB')
-    original.save(os.path.join(output_dir, 'original.png'))
     gt_only = original.copy()
     pred_only = original.copy()
     overlay = original.copy()
@@ -207,15 +218,23 @@ def _draw_case(dataset, record, output_dir):
             draw.rectangle(tuple(box), outline=color, width=3)
             draw.text((box[0], min(original.size[1] - 12, box[3] + 2)),
                       label, fill=color)
-    legend_y = min(20, max(0, original.size[1] - 1))
     for image, draw, legend in (
             (gt_only, gt_draw, 'GT TP: green | GT FN/error: yellow'),
             (pred_only, pred_draw, 'TP prediction: blue | FP prediction: red'),
             (overlay, overlay_draw,
              'GT TP: green | GT FN/error: yellow | TP prediction: blue | FP: red')):
-        draw.rectangle((0, 0, image.size[0], legend_y + 18), fill=(0, 0, 0))
+        draw.rectangle((0, 0, image.size[0], 15), fill=(0, 0, 0))
         draw.text((4, 3), legend, fill=(255, 255, 255))
+    original.save(os.path.join(output_dir, 'original.png'))
+    # Preserve the standard four-colour overlay and expose paired errors separately.
+    for e in record['events']:
+        if e['type'] not in ('class_confusion', 'localization_error'):
+            continue
+        gt, pred = record['gt_boxes'][e['gt_index']], record['pred_boxes'][e['pred_index']]
+        overlay_draw.line(((gt[0]+gt[2])/2, (gt[1]+gt[3])/2,
+                           (pred[0]+pred[2])/2, (pred[1]+pred[3])/2), fill='white', width=2)
     gt_only.save(os.path.join(output_dir, 'gt.png'))
+    # The requested prediction layer always distinguishes TP blue / errors red.
     pred_only.save(os.path.join(output_dir, 'prediction.png'))
     overlay.save(os.path.join(output_dir, 'overlay.png'))
     write_json(os.path.join(output_dir, 'error.json'), record)
@@ -237,41 +256,23 @@ def _load_predictions(path):
         normalized[image_id] = value
     return normalized
 
-
 def analyze_domain(alias, dataset_name, dataset, prediction_path, root,
                    output_root, low_confidence_threshold,
                    low_light_threshold, low_contrast_threshold):
+    core.check_classes(dataset)
     predictions = _load_predictions(prediction_path)
+    core.check_coverage(dataset, predictions)
     raw_ids = list(dataset.ids)
-    dataset_ids = [str(value) for value in raw_ids]
     raw_id_by_string = dict((str(value), value) for value in raw_ids)
-    if len(dataset_ids) != len(set(dataset_ids)):
-        raise RuntimeError('Dataset contains duplicate image IDs: ' + dataset_name)
-    prediction_ids = list(predictions.keys())
-    missing = sorted(set(dataset_ids) - set(prediction_ids))
-    extra = sorted(set(prediction_ids) - set(dataset_ids))
-    if missing or extra:
-        raise RuntimeError(
-            'Prediction coverage mismatch %s: missing=%d extra=%d first_missing=%s first_extra=%s'
-            % (dataset_name, len(missing), len(extra),
-               missing[:3], extra[:3]))
-    # Preserve the prediction dictionary insertion order used by the original
-    # VOC evaluator, including deterministic tie ordering across images.
-    ids = prediction_ids
-    if len(ids) != len(dataset):
-        raise RuntimeError('Full prediction count differs from dataset length')
+    # Preserve VOC insertion order for equal scores. Engine keys are the
+    # original dataset IDs; no detector-space inverse scaling is needed here.
+    ids = list(predictions)
 
     domain_dir = os.path.join(output_root, alias)
     metrics_dir = os.path.join(domain_dir, 'metrics')
-    predictions_dir = os.path.join(domain_dir, 'predictions')
-    error_images_dir = os.path.join(domain_dir, 'error_images')
-    reports_dir = os.path.join(domain_dir, 'reports')
     cases_dir = os.path.join(domain_dir, alias + '_32_cases')
-    for directory in (metrics_dir, predictions_dir, error_images_dir,
-                      reports_dir, cases_dir):
+    for directory in (metrics_dir, cases_dir):
         os.makedirs(directory)
-    shutil.copy2(prediction_path, os.path.join(
-        predictions_dir, os.path.basename(prediction_path)))
 
     from detection.data.evaluations.voc_eval import eval_detection_voc
 
@@ -305,6 +306,14 @@ def analyze_domain(alias, dataset_name, dataset, prediction_path, root,
         gt_boxes = _array(annotation['boxes'], np.float32).reshape(-1, 4)
         gt_labels = _array(annotation['labels'], np.int64).reshape(-1)
         pred = predictions[image_id]
+        if str(img_info.get('id', image_id)) != image_id:
+            raise ValueError('Annotation ID mismatch: ' + image_id)
+        if len(gt_boxes) != len(gt_labels) or not np.isfinite(gt_boxes).all():
+            raise RuntimeError('Invalid GT: ' + image_id)
+        for labels in (annotation['labels'], pred['labels']):
+            raw = _array(labels)
+            if raw.size and (not np.isfinite(raw).all() or not np.equal(raw, raw.astype(int)).all()):
+                raise ValueError('Invalid label for ' + image_id)
         pred_boxes = _array(pred['boxes'], np.float32).reshape(-1, 4)
         pred_labels = _array(pred['labels'], np.int64).reshape(-1)
         pred_scores = _array(pred['scores'], np.float32).reshape(-1)
@@ -325,11 +334,14 @@ def analyze_domain(alias, dataset_name, dataset, prediction_path, root,
             raise RuntimeError('Missing source image: ' + image_path)
         with Image.open(image_path) as image:
             image_width, image_height = image.size
+        if ('width' in img_info and int(img_info['width']) != image_width) or (
+                'height' in img_info and int(img_info['height']) != image_height):
+            raise RuntimeError('Original image size mismatch: ' + image_id)
         image_attr = _image_attributes(
             image_path, low_light_threshold, low_contrast_threshold)
         low_light_images += int(image_attr['low_light_proxy'])
         low_contrast_images += int(image_attr['low_contrast_proxy'])
-        object_attrs, xml_path = _xml_attributes(root, image_id, len(gt_boxes))
+        object_attrs, xml_path = _xml_attributes(root, image_id, gt_boxes, gt_labels, dataset)
         if object_attrs is None:
             occlusion_available = False
             object_attrs = [None] * len(gt_boxes)
@@ -361,6 +373,12 @@ def analyze_domain(alias, dataset_name, dataset, prediction_path, root,
             total_difficult += sum(
                 1 for value in difficult_record if value is True)
 
+        for j, obj in enumerate(object_attrs):
+            if obj is None:
+                object_attrs[j] = dict(occluded=None, truncated=None, difficult=difficult_record[j])
+            elif 'difficult' in annotation:
+                obj['difficult'] = difficult_record[j]
+
         gt_sizes = [core.size_name(box, image_width, image_height)
                     for box in gt_boxes]
         pred_sizes = [core.size_name(box, image_width, image_height)
@@ -368,6 +386,7 @@ def analyze_domain(alias, dataset_name, dataset, prediction_path, root,
         image_events = []
         for event in events:
             item = dict(event)
+            item.update(gt_class=None, pred_class=None, score=None, gt_size=None, pred_size=None)
             gt_index = event['gt_index']
             pred_index = event['pred_index']
             if gt_index is not None:
@@ -435,6 +454,7 @@ def analyze_domain(alias, dataset_name, dataset, prediction_path, root,
 
         image_counts = core.assert_accounting(
             image_events, len(gt_boxes), len(pred_boxes))
+        core.add_rates(image_counts)
         image_counts['images'] = 1
         record = {
             'image_id': image_id,
@@ -467,6 +487,37 @@ def analyze_domain(alias, dataset_name, dataset, prediction_path, root,
             'events': image_events,
             'xml_path': xml_path,
         }
+        record['per_class'] = core.class_counts(
+            image_events, [g['class'] for g in record['gt_objects']],
+            [p['class'] for p in record['predictions']])
+        for event in image_events:
+            if event['gt_index'] is None:
+                event['nearest_gt'] = (record['gt_objects'][event['nearest_gt_index']]
+                                       if event.get('nearest_gt_index') is not None else None)
+            else:
+                event['difficult'] = difficult_record[event['gt_index']]
+            event['gt_box'] = gt_boxes[event['gt_index']].tolist() if event['gt_index'] is not None else None
+            event['pred_box'] = pred_boxes[event['pred_index']].tolist() if event['pred_index'] is not None else None
+            event['image_id'] = image_id
+            event['brightness'] = image_attr['mean_luminance_0_255']
+            event['contrast'] = image_attr['luminance_p90_minus_p10']
+            event['error_class'] = event['type']
+            gt_i = event['gt_index']
+            event['dense_scene'] = bool(dense_scene)
+            event['score_source'] = 'post_nms_only'
+            event['post_nms_candidate_status'] = 'NOT_APPLICABLE'
+            if gt_i is not None and event['type'] != 'true_positive':
+                near = [(core.box_iou(gt_boxes[gt_i], pred_boxes[k]), k)
+                        for k in range(len(pred_boxes)) if pred_labels[k] == gt_labels[gt_i]]
+                nearby = sorted((iou, k) for iou, k in near if iou >= .10)
+                event['same_class_post_nms'] = [
+                    dict(pred_index=k, iou=iou, score=float(pred_scores[k]),
+                         box=pred_boxes[k].tolist(), localization_gap=iou < .5,
+                         low_score=bool(pred_scores[k] < low_confidence_threshold))
+                    for iou, k in reversed(nearby)]
+                event['pre_nms_candidates'] = 'UNAVAILABLE'
+                event['post_nms_candidate_status'] = ('SAME_CLASS_IOU_GE_0.10'
+                    if nearby else 'NONE_RETAINED_AT_IOU_0.10')
         records.append(record)
         pred_boxes_all.append(_array(pred['boxes']).reshape(-1, 4))
         pred_labels_all.append(_array(pred['labels']).reshape(-1))
@@ -487,16 +538,7 @@ def analyze_domain(alias, dataset_name, dataset, prediction_path, root,
     ap_values = voc['ap']
     if not np.isfinite(float(voc['map'])):
         raise RuntimeError('Project VOC evaluator returned non-finite mAP')
-    observed_class_ids = set(
-        int(value) for labels in gt_labels_all + pred_labels_all
-        for value in labels.tolist()
-        if 0 <= int(value) < len(dataset.CLASSES))
-    active_class_ids = set(
-        class_id for class_id in range(0, len(dataset.CLASSES))
-        if (not hasattr(dataset, 'IS_USE')
-            or class_id >= len(dataset.IS_USE)
-            or bool(dataset.IS_USE[class_id])))
-    class_ids = sorted(observed_class_ids | active_class_ids)
+    class_ids = list(range(len(core.CLASSES)))
     class_names = dict((class_id, _class_name(dataset, class_id))
                        for class_id in class_ids)
     ap_by_name = {}
@@ -506,12 +548,13 @@ def analyze_domain(alias, dataset_name, dataset, prediction_path, root,
             None if value is None or not np.isfinite(float(value))
             else float(value))
 
+    recalls = core.voc_recalls(voc)
     totals = core.counts_from_events(overall_events)
     if totals['gt'] != total_gt or totals['predictions'] != total_predictions:
         raise RuntimeError('Full-set event totals disagree with dataset/prediction counts')
-    rates = core.prf(totals['tp'], totals['fp'], totals['fn'])
     overall = dict(totals)
-    overall.update(rates)
+    core.add_rates(overall)
+    overall['mREC'] = sum(recalls.values()) / len(recalls)
     overall.update({
         'mAP': float(voc['map']),
         'mAP_protocol': 'project eval_detection_voc, IoU=0.50, use_07_metric=False',
@@ -541,7 +584,6 @@ def analyze_domain(alias, dataset_name, dataset, prediction_path, root,
                    localization_fn=item['localization_fn'],
                    duplicate_fp=item['duplicate_fp'],
                    background_fp=item['background_fp'])
-        row.update(core.prf(item['tp'], item['fp'], item['fn']))
         pure_fn = item['fn'] - item['class_confusion_fn'] - item['localization_fn']
         row.update({
             'pure_fn': pure_fn,
@@ -559,6 +601,10 @@ def analyze_domain(alias, dataset_name, dataset, prediction_path, root,
                 item['localization_fn'], item['fn']),
             'pure_fn_share': _safe_rate(pure_fn, item['fn']),
         })
+        core.add_rates(row)
+        if row['predictions'] != sum(r['pred_labels'].count(class_id) for r in records):
+            raise RuntimeError('Per-class prediction count mismatch: ' + name)
+        row['voc_recall'] = recalls[name]
         per_class_rows.append(row)
 
     per_size_rows = []
@@ -566,7 +612,7 @@ def analyze_domain(alias, dataset_name, dataset, prediction_path, root,
         item = per_size[name]
         row = dict(size=name, gt=item['gt'], tp=item['tp'],
                    fp=item['fp'], fn=item['fn'])
-        row.update(core.prf(item['tp'], item['fp'], item['fn']))
+        core.add_rates(row)
         per_size_rows.append(row)
 
     for metric in ('tp', 'fp', 'fn'):
@@ -579,81 +625,27 @@ def analyze_domain(alias, dataset_name, dataset, prediction_path, root,
     if sum(row['gt'] for row in per_size_rows) != total_gt:
         raise RuntimeError('Per-size GT totals do not reconcile')
 
-    full_rows = [dict(scope='overall', class_name='', size='',
-                      gt=overall['gt'], predictions=overall['predictions'],
-                      tp=overall['tp'], fp=overall['fp'], fn=overall['fn'],
-                      precision=overall['precision'], recall=overall['recall'],
-                      f1=overall['f1'], ap=overall['mAP'])]
-    for row in per_class_rows:
-        full_rows.append(dict(scope='class', class_name=row['class_name'],
-                              size='', gt=row['gt'], predictions='',
-                              tp=row['tp'], fp=row['fp'], fn=row['fn'],
-                              precision=row['precision'], recall=row['recall'],
-                              f1=row['f1'], ap=row['ap']))
-    for row in per_size_rows:
-        full_rows.append(dict(scope='size', class_name='', size=row['size'],
-                              gt=row['gt'], predictions='', tp=row['tp'],
-                              fp=row['fp'], fn=row['fn'],
-                              precision=row['precision'], recall=row['recall'],
-                              f1=row['f1'], ap=''))
-
-    scene_strata = {}
-    for attribute, getter in (
-            ('low_light', lambda record: record['image_attributes']['low_light_proxy']),
-            ('low_contrast', lambda record: record['image_attributes']['low_contrast_proxy']),
-            ('dense_scene', lambda record: record['dense_scene_heuristic'])):
-        for state in (True, False):
-            key = attribute + ('_yes' if state else '_no')
-            group = [record for record in records if bool(getter(record)) == state]
-            gt_count = sum(len(record['gt_boxes']) for record in group)
-            fn_count = sum(
-                1 for record in group for event in record['events']
-                if event['type'] in (
-                    'false_negative', 'class_confusion',
-                    'localization_error'))
-            scene_strata[key] = {
-                'images': len(group), 'gt': gt_count, 'fn': fn_count,
-                'fn_rate': _safe_rate(fn_count, gt_count),
-            }
-    occlusion_strata = {}
-    for state in (True, False):
-        group_gt = 0
-        group_fn = 0
-        for record in records:
-            for gt_index, obj in enumerate(record['gt_objects']):
-                attrs = obj.get('attributes')
-                if attrs is None or attrs.get('occluded') is None:
-                    continue
-                if bool(attrs.get('occluded')) != state:
-                    continue
-                group_gt += 1
-                event = next((item for item in record['events']
-                              if item.get('gt_index') == gt_index), None)
-                if event is not None and event['type'] in (
-                        'false_negative', 'class_confusion',
-                        'localization_error'):
-                    group_fn += 1
-        occlusion_strata['occluded' if state else 'not_occluded'] = {
-            'gt': group_gt, 'fn': group_fn,
-            'fn_rate': _safe_rate(group_fn, group_gt),
-        }
-    primary_error_total = sum(
-        1 for event in overall_events
-        if event['type'] in (
-            'false_negative', 'background_fp', 'class_confusion',
-            'duplicate_detection', 'localization_error'))
+    strata, confusion = core.slice_metrics(records)
+    for row in per_class_rows + per_size_rows:
+        if row['tp'] + row['fp'] != row['predictions'] or row['tp'] + row['fn'] != row['gt']:
+            raise RuntimeError('Inconsistent class or scale partition')
+    primary_error_total = sum(e['type'] != 'true_positive' for e in overall_events)
     primary_error_shares = dict(
-        (name, _safe_rate(
-            sum(1 for event in overall_events if event['type'] == name),
-            primary_error_total))
-        for name in ('false_negative', 'background_fp', 'class_confusion',
-                     'duplicate_detection', 'localization_error'))
+        (name, _safe_rate(sum(e['type'] == name for e in overall_events),
+                          primary_error_total))
+        for name in ERROR_TYPES if name != 'true_positive')
     summary = {
         'domain': alias, 'dataset_name': dataset_name,
         'images': len(ids), 'gt_objects': total_gt,
         'predictions': total_predictions, 'overall': overall,
         'per_class': dict((row['class_name'], row) for row in per_class_rows),
         'per_size': dict((row['size'], row) for row in per_size_rows),
+        'strata': strata, 'confusion_matrix': confusion,
+        'attributes_status': {flag: ('UNAVAILABLE' if not coverage else
+                                     'COMPLETE' if coverage == total_gt else 'PARTIAL')
+                              for flag, coverage in
+                              ((f, strata[f + '_1']['gt'] + strata[f + '_0']['gt'])
+                               for f in ('occluded', 'truncated', 'difficult'))},
         'primary_error_types': {
             name: sum(1 for event in overall_events if event['type'] == name)
             for name in ERROR_TYPES},
@@ -684,84 +676,31 @@ def analyze_domain(alias, dataset_name, dataset, prediction_path, root,
         ],
     }
     write_json(os.path.join(metrics_dir, alias + '_per_image_errors.json'), records)
-    write_json(os.path.join(metrics_dir, alias + '_error_summary.json'), summary)
-    write_csv(os.path.join(metrics_dir, alias + '_full_metrics.csv'), full_rows,
-              ('scope', 'class_name', 'size', 'gt', 'predictions', 'tp',
-               'fp', 'fn', 'precision', 'recall', 'f1', 'ap'))
+    write_csv(os.path.join(metrics_dir, alias + '_per_image_counts.csv'),
+              [dict(r['counts'], image_id=r['image_id']) for r in records],
+              ['image_id'] + list(records[0]['counts']))
+    write_csv(os.path.join(metrics_dir, alias + '_full_metrics.csv'), [overall], list(overall))
     write_csv(os.path.join(metrics_dir, alias + '_per_class_errors.csv'),
-              per_class_rows,
-              ('class_id', 'class_name', 'is_use', 'gt', 'tp', 'fp', 'fn', 'precision',
-               'recall', 'f1', 'ap', 'class_confusion_fp',
-               'class_confusion_fn', 'localization_fp', 'localization_fn',
-               'duplicate_fp', 'background_fp'))
+              per_class_rows, list(per_class_rows[0]))
+    write_csv(os.path.join(metrics_dir, alias + '_confusion_matrix.csv'),
+              [dict(confusion[name], gt_class=name) for name in core.CLASSES],
+              ['gt_class'] + list(core.CLASSES))
+    write_csv(os.path.join(metrics_dir, alias + '_strata.csv'),
+              [dict(strata[key], group=key) for key in sorted(strata)],
+              ['group'] + sorted(set().union(*(set(x) for x in strata.values()))))
     write_csv(os.path.join(metrics_dir, alias + '_per_size_metrics.csv'),
-              per_size_rows,
-              ('size', 'gt', 'tp', 'fp', 'fn', 'precision', 'recall', 'f1'))
+              per_size_rows, list(per_size_rows[0]))
 
     selected = core.select_case_records(records, 32)
-    if len(ids) >= 32 and len(selected) != 32:
-        raise RuntimeError('Expected exactly 32 unique representative images')
+    summary['representative_cases'] = []
     for index, record in enumerate(selected, 1):
-        case_path = os.path.join(cases_dir, '%02d_%s' % (
-            index, os.path.splitext(os.path.basename(record['file_name']))[0]))
-        _draw_case(dataset, record, case_path)
-        shutil.copy2(
-            os.path.join(case_path, 'overlay.png'),
-            os.path.join(error_images_dir, '%02d_%s_overlay.png' % (
-                index, os.path.splitext(os.path.basename(record['file_name']))[0])))
-    summary['representative_cases'] = [
-        {'rank': index, 'image_id': record['image_id'],
-         'events': [event['type'] for event in record['events']]}
-        for index, record in enumerate(selected, 1)]
+        name = 'case_%03d' % index
+        _draw_case(dataset, record, os.path.join(cases_dir, name))
+        summary['representative_cases'].append(dict(
+            case=name, image_id=record['image_id'], selected_for=record['selected_for'],
+            counts=record['counts'], image_attributes=record['image_attributes']))
     summary['representative_case_count'] = len(selected)
     write_json(os.path.join(metrics_dir, alias + '_error_summary.json'), summary)
-
-    report_lines = [
-        '# %s Baseline error analysis' % alias.title(), '',
-        '- Images: %d' % overall['images'],
-        '- GT objects: %d' % overall['gt'],
-        '- Predictions: %d' % overall['predictions'],
-        '- TP / FP / FN: %d / %d / %d' % (
-            overall['tp'], overall['fp'], overall['fn']),
-        '- Precision / Recall / F1: %.4f / %.4f / %.4f' % (
-            overall['precision'], overall['recall'], overall['f1']),
-        '- VOC mAP: %.4f' % overall['mAP'],
-        '', '## Primary mutually exclusive errors', '',
-    ]
-    for name in ('class_confusion', 'localization_error', 'false_negative',
-                 'duplicate_detection', 'background_fp'):
-        report_lines.append('- %s: %d' % (
-            name, summary['primary_error_types'][name]))
-    report_lines.extend(['', '## Per-class', '',
-                         '| Class | GT | TP | FP | FN | Precision | Recall | F1 | AP |',
-                         '|---|---:|---:|---:|---:|---:|---:|---:|---:|'])
-    for row in per_class_rows:
-        row_text = dict(row)
-        row_text['ap'] = 'N/A' if row['ap'] is None else '%.3f' % row['ap']
-        report_lines.append(
-            '| {class_name} | {gt} | {tp} | {fp} | {fn} | {precision:.3f} | {recall:.3f} | {f1:.3f} | {ap} |'.format(**row_text))
-    report_lines.extend([
-        '', '## Scale', '',
-        '| Size | GT | TP | FP | FN | Precision | Recall | F1 |',
-        '|---|---:|---:|---:|---:|---:|---:|---:|'])
-    for row in per_size_rows:
-        report_lines.append(
-            '| {size} | {gt} | {tp} | {fp} | {fn} | {precision:.3f} | {recall:.3f} | {f1:.3f} |'.format(**row))
-    report_lines.extend([
-        '', '## Image attributes and limitations', '',
-        '- Low-light proxy images: %d (mean grayscale luminance < %.1f).' % (
-            low_light_images, low_light_threshold),
-        '- Low-contrast proxy images: %d (P90-P10 grayscale < %.1f).' % (
-            low_contrast_images, low_contrast_threshold),
-        '- Occlusion XML attributes available: %s.' % occlusion_available,
-        '- Dense-scene heuristic: at least five annotated objects in one image.',
-        '- Attribute counts are diagnostic associations, not causal estimates.',
-        '', '## Representative cases', '',
-        '- Saved %d deterministic cases under %s.' % (len(selected), cases_dir),
-    ])
-    with open(os.path.join(reports_dir, alias + '_report.md'), 'w') as stream:
-        stream.write('\n'.join(report_lines) + '\n')
-
     return summary
 
 
@@ -769,6 +708,7 @@ def _build_datasets(config_file):
     from detection.config import cfg
     from detection.data.build import build_data_loaders
     cfg.merge_from_file(config_file)
+    cfg.merge_from_list(['DATASETS.TESTS', repr([name for _, name in DOMAINS])])
     cfg.freeze()
     expected = tuple(name for _, name in DOMAINS)
     if tuple(cfg.DATASETS.TESTS) != expected:
@@ -782,278 +722,247 @@ def _build_datasets(config_file):
     return cfg, [loader.dataset for loader in loaders]
 
 
+
+
+ERROR_NAMES = {'true_positive': '正确检测', 'false_negative': '纯漏检',
+               'class_confusion': '类别混淆', 'localization_error': '定位偏差',
+               'duplicate_detection': '重复检测', 'background_fp': '背景误检'}
+GROUPS = (('size_small', 'size_large', '小目标与大目标'),
+          ('size_medium', 'size_large', '中目标与大目标'),
+          ('light_1', 'light_0', '低照度与其他图像'),
+          ('contrast_1', 'contrast_0', '低对比度与其他图像'),
+          ('dense_1', 'dense_0', '密集与其他图像'),
+          ('occluded_1', 'occluded_0', '标注遮挡与无遮挡'),
+          ('truncated_1', 'truncated_0', '标注截断与未截断'),
+          ('difficult_1', 'difficult_0', '困难与普通标注'))
+
+
+def percent(value):
+    return 'UNAVAILABLE' if value is None else '%.3f%%' % (100 * value)
+
+
+def paired(left, right, key='fn'):
+    denominator = 'predictions' if key == 'duplicate_detection' else 'gt'
+    n, m = left[denominator], right[denominator]
+    a = float(left[key]) / n if n else None
+    b = float(right[key]) / m if m else None
+    # Descriptive coverage only. Correlated objects within images preclude
+    # interpreting this support flag as statistical significance.
+    level = 'UNAVAILABLE' if not n or not m else (
+        '样本有限' if min(n, m) < 30 else '描述性对照')
+    return '%d/%d (%s) 对 %d/%d (%s)，%s' % (
+        left[key], n, percent(a), right[key], m, percent(b), level)
+
+
+def bottlenecks(summary):
+    shares = summary['primary_error_shares']
+    suggestions = {
+        'false_negative': '源域检查候选覆盖、ROI 得分及尺度分布，再决定是否研究细节保留。',
+        'class_confusion': '固定同一 ROI 核对类别分数与增强前后的语义一致性。',
+        'localization_error': '比较源域框回归误差和原图边界，核查边缘传播。',
+        'duplicate_detection': '优先检查已有候选重叠和抑制记录，图像增强的依据弱。',
+        'background_fp': '在晴天源图核查背景纹理响应和分类置信度，先排除漏标。'}
+    ordered = sorted(suggestions, key=lambda k: (-summary['primary_error_types'][k], k))
+    for kind in ordered[:3]:
+        number = summary['primary_error_types'][kind]
+        if not number:
+            break
+        yield '{} {} 次，占错误事件 {}。{}'.format(
+            ERROR_NAMES[kind], number, percent(shares[kind]), suggestions[kind])
+
+
+def report(output, domains, provenance):
+    compare = os.path.join(output, 'comparison')
+    final = os.path.join(output, 'final_report')
+    os.makedirs(compare)
+    os.makedirs(final)
+    identity = provenance['identity']
+    lines = ['# U1 AHDR-only 全量检测错误报告', '',
+             'Git \x60%s\x60，A5-0 SHA256 \x60%s\x60，YAML SHA256 \x60%s\x60。' % (
+                 provenance['git_sha'], identity['checkpoint_sha256'], identity['config_sha256']),
+             '输入 identity，无外置 ASAN，六步 AHDR，残差 0.6，Step6 参考 5，EMA 0.85。'
+             '检测输出保留原后处理。VOC IoU=0.50，连续 AP。', '',
+             '诊断按置信度优先一对一匹配；混淆与定位各占一个事件，同时记预测类 FP 和真实类 FN。'
+             '纯漏检只计剩余 GT。VOC 使用原困难标注和像素闭区间；诊断按原工具连续框计算，'
+             '包含数据集返回的所有 GT。FN 率为 FN/GT，FP 率为 FP/预测数。', '',
+             '|域|实际 split|图像|GT|预测|TP|FP|FN|Precision|Recall|F1|mAP|mREC|',
+             '|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|']
+    full, classes, scales = [], [], []
+    for alias, summary in domains.items():
+        r = summary['overall']
+        domain = provenance['domains'][alias]
+        full.append(dict(r, domain=alias))
+        lines.append('|%s|%s|%d|%d|%d|%d|%d|%d|%s|' % (
+            alias, domain['registration']['split'], r['images'], r['gt'], r['predictions'],
+            r['tp'], r['fp'], r['fn'], '|'.join(percent(r[k]) for k in
+                                               ('precision', 'recall', 'f1', 'mAP', 'mREC'))))
+        for name in core.CLASSES:
+            classes.append(dict(summary['per_class'][name], domain=alias))
+        for name in ('small', 'medium', 'large'):
+            scales.append(dict(summary['per_size'][name], domain=alias))
+    for name, rows in [('comparison', full), ('class_comparison', classes),
+                       ('scale_comparison', scales)]:
+        write_csv(os.path.join(compare, 'fog_night_' + name + '.csv'), rows, list(rows[0]))
+
+    for alias, summary in domains.items():
+        lines.extend(['', '## ' + alias.title(), '',
+                      '|类别|GT|预测|TP|FP|FN|AP|VOC Recall|Precision|Recall|F1|FN率|FP率|',
+                      '|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|'])
+        for cls in core.CLASSES:
+            row = summary['per_class'][cls]
+            lines.append('|%s|%d|%d|%d|%d|%d|%s|' % (
+                cls, row['gt'], row['predictions'], row['tp'], row['fp'], row['fn'],
+                '|'.join(percent(row[key]) for key in
+                         ('ap', 'voc_recall', 'precision', 'recall', 'f1', 'fn_rate', 'fp_rate'))))
+        counts = summary['primary_error_types']
+        totals = summary['overall']
+        lines.append('错误总量中直接漏检 %d，错类 %d，定位偏差 %d。'
+                     '同类保留低分框线索 %d 个。三者共同构成 %d 个 FN。' % (
+                         counts['false_negative'], counts['class_confusion'],
+                         counts['localization_error'], summary['auxiliary_attributes']['low_confidence_miss'],
+                         totals['fn']))
+        lines.append('低亮度图片 %d/%d，低对比度图片 %d/%d；GT 困难标记 %d 个。' % (
+            totals['low_light_proxy_images'], totals['images'], totals['low_contrast_proxy_images'],
+            totals['images'], totals['difficult_gt_count']))
+        lines.append('尺寸按 GT 面积占原图面积分组：小 <1%，中 1% 至不足 5%，大 ≥5%。')
+        lines.extend(['', '### 互斥事件（含 TP 的事件总数为分母）', ''])
+        for key, label in ERROR_NAMES.items():
+            lines.append('- %s [%s] %d / %d，%s' % (
+                label, key, counts[key], sum(counts.values()),
+                percent(_safe_rate(counts[key], sum(counts.values())))))
+        lines.extend(['', '### 各类最常见错误与对照', ''])
+        for name in core.CLASSES:
+            row = summary['per_class'][name]
+            others = dict((k, summary['overall'][k] - row[k]) for k in ('gt', 'fn', 'predictions', 'fp'))
+            top = max(('pure_fn', 'class_confusion_fn', 'localization_fn', 'duplicate_fp',
+                       'background_fp', 'class_confusion_fp', 'localization_fp'), key=row.get)
+            lines.append('- %s：%s。FN 对其余类 %s；FP 对其余类 %s。' % (
+                name, ('%s=%d' % (top, row[top]) if row[top] else '无错误'),
+                paired(row, others), paired(row, others, 'fp')))
+        lines.extend(['', '### 目标尺度、外观与场景分层', '',
+                      '亮度均值 <60，灰度 P90−P10 <40，密集场景 GT≥5。'
+                      '每行依次列出本组与对照组的事件数、分母和比率。'
+                      'UNAVAILABLE 表示缺失、未可靠对齐或分母为空。', ''])
+        groups = summary['strata']
+        for one, zero, title in GROUPS:
+            a, b = groups[one], groups[zero]
+            lines.append('- %s：FN %s；定位 %s；混淆 %s。' % (
+                title, paired(a, b), paired(a, b, 'localization_error'), paired(a, b, 'class_confusion')))
+            if one.startswith(('light', 'contrast', 'dense')):
+                lines.append('  覆盖 %d / %d 张图；重复检测占预测比例 %s。' %
+                             (a['images'], b['images'], paired(a, b, 'duplicate_detection')))
+        for size in ('small', 'medium', 'large'):
+            group = groups['size_' + size]
+            lines.append('- %s：GT %d，FN %d，定位 %d，混淆 %d。' % (
+                size, group['gt'], group['fn'], group['localization_error'], group['class_confusion']))
+        lines.extend(['', '### 典型错误（按错误类型轮转，最多 32 张）', ''])
+        lines.append('可核验 XML 属性：%s。' % json.dumps(summary['attributes_status'], sort_keys=True))
+        for case in summary['representative_cases']:
+            rel = '../{0}/{0}_32_cases/{1}'.format(alias, case['case'])
+            desc = '，'.join('%s %d' % (label, case['counts'].get('tp' if key == 'true_positive' else key))
+                            for key, label in ERROR_NAMES.items() if case['counts'].get('tp' if key == 'true_positive' else key))
+            lines.append('- %s（%s）：%s。[叠加图](%s/overlay.png) · [详情](%s/error.json)' %
+                         (case['image_id'], case['selected_for'], desc, rel, rel))
+    fog, night = domains['fog'], domains['night']
+    lines.extend(['', '## Fog 与 Night 的差异', '',
+                  'Fog − Night mAP：%+.3f 个百分点。以下顺序均为 Fog 对 Night。' %
+                  (100 * (fog['overall']['mAP'] - night['overall']['mAP'])), ''])
+    for cls in core.CLASSES:
+        a, b = fog['per_class'][cls], night['per_class'][cls]
+        lines.append('- %s：AP %s / %s；FN %s；FP %s。' % (
+            cls, percent(a['ap']), percent(b['ap']), paired(a, b), paired(a, b, 'fp')))
+    for key, label in [('fn', '漏检'), ('fp', '误检'), ('class_confusion', '混淆'),
+                       ('localization_error', '定位'), ('duplicate_detection', '重复检测')]:
+        denom = 'predictions' if key in ('fp', 'duplicate_detection') else 'gt'
+        left, right = (dict(s['overall'], **s['primary_error_types']) for s in (fog, night))
+        lines.append('- %s：%s' % (label, paired(left, right, key)))
+    lines.extend(['', '## 两域合计前三项错误及研究建议', ''])
+    combined = {k: sum(x['primary_error_types'][k] for x in domains.values()) for k in ERROR_TYPES}
+    total = sum(combined.values()) - combined['true_positive']
+    shares = {k: _safe_rate(n, total) for k, n in combined.items()}
+    for item in bottlenecks(dict(primary_error_types=combined, primary_error_shares=shares)):
+        lines.append('- ' + item)
+    if not total:
+        lines.append('无错误事件，无法识别瓶颈。')
+    lines.extend(['', '### AHDR 后续验证优先级', ''])
+    for first, other, topic in [('size_small', 'size_large', '小目标细节'),
+                                ('contrast_1', 'contrast_0', '低对比度区域'),
+                                ('light_1', 'light_0', '弱光区域')]:
+        available = []
+        for name, domain in domains.items():
+            left, right = domain['strata'][first], domain['strata'][other]
+            if min(left['gt'], right['gt']) >= 30:
+                available.append((name, left['fn_rate'] - right['fn_rate']))
+        status = ('优先在源域验证' if len(available) == 2 and all(d > 0 for _, d in available)
+                  else '样本不足或方向不一致，暂不优先')
+        lines.append('- %s：%s。组间 FN 差（百分点）%s。' % (
+            topic, status, '，'.join('%s %+.2f' % (n, 100 * d) for n, d in available) or 'UNAVAILABLE'))
+    lines.extend(['', '### 证据限制', '',
+                  '所有分层均为描述性关联，30 个分母单位只用于标记稀疏组。'
+                  '场景内目标相关，照度、尺度和遮挡可能共同变化。'
+                  '仅有后处理保留框，无法重建被 NMS 或分数过滤的候选。'
+                  '典型图不能用于估计发生率。上述研究建议须在源域独立验证，不据此调整目标域参数。'])
+    lines.extend(['', '### 可解释范围', '',
+                  '每图保留的低置信同类框仅作复核线索，详见同类候选字段。'
+                  '亮度与对比度是全图代理，不能表示目标内部光照或天气的因果效应。'
+                  '高定位错误率可在源域验证轮廓保持。类别混淆需对照同一 ROI 的分类响应。'
+                  '重复框、背景与采样问题需分别核查，增强本身不保证消除这些错误。'])
+    with open(os.path.join(final, 'final_error_analysis_report.md'), 'x', encoding='utf-8') as stream:
+        stream.write('\n'.join(lines) + '\n')
+
+
 def main():
+    import evaluate_u3_a2_baseline_full as u1
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--config-file', required=True)
-    parser.add_argument('--fog-predictions', required=True)
-    parser.add_argument('--night-predictions', required=True)
-    parser.add_argument('--output', required=True)
-    parser.add_argument('--low-confidence-threshold', type=float, default=0.5)
-    parser.add_argument('--low-light-threshold', type=float, default=60.0)
-    parser.add_argument('--low-contrast-threshold', type=float, default=40.0)
+    for name in ('run-dir', 'manifest', 'config-file', 'checkpoint'):
+        parser.add_argument('--' + name, required=True)
     args = parser.parse_args()
-    if not (0.0 <= args.low_confidence_threshold <= 1.0):
-        raise ValueError('low-confidence threshold must be in [0,1]')
-    if not os.path.isdir(args.output):
-        os.makedirs(args.output)
-    if os.path.exists(os.path.join(args.output, 'final_report')):
-        raise RuntimeError('Output already contains a completed analysis')
-    cfg, datasets = _build_datasets(args.config_file)
-    summaries = {}
-    roots = {
-        name: __import__('detection.data.build', fromlist=['DATASETS']).DATASETS[name]['root']
-        for _, name in DOMAINS
-    }
-    for (alias, dataset_name), dataset, prediction_path in zip(
-            DOMAINS, datasets,
-            (args.fog_predictions, args.night_predictions)):
-        if not os.path.isfile(prediction_path):
-            raise IOError('Missing prediction dump: ' + prediction_path)
-        summaries[alias] = analyze_domain(
-            alias, dataset_name, dataset, prediction_path, roots[dataset_name],
-            args.output, args.low_confidence_threshold,
-            args.low_light_threshold, args.low_contrast_threshold)
-
-    comparison_dir = os.path.join(args.output, 'comparison')
-    final_dir = os.path.join(args.output, 'final_report')
-    os.makedirs(comparison_dir)
-    os.makedirs(final_dir)
-    comparison = {
-        'fog': summaries['fog']['overall'],
-        'night': summaries['night']['overall'],
-        'primary_error_types': {
-            'fog': summaries['fog']['primary_error_types'],
-            'night': summaries['night']['primary_error_types'],
-        },
-        'primary_error_shares': {
-            'fog': summaries['fog']['primary_error_shares'],
-            'night': summaries['night']['primary_error_shares'],
-        },
-        'per_size': {
-            'fog': summaries['fog']['per_size'],
-            'night': summaries['night']['per_size'],
-        },
-        'per_class': {},
-    }
-    class_names = sorted(
-        set(summaries['fog']['per_class']) |
-        set(summaries['night']['per_class']))
-    for name in class_names:
-        fog = summaries['fog']['per_class'].get(name, {})
-        night = summaries['night']['per_class'].get(name, {})
-        comparison['per_class'][name] = {
-            'fog': fog, 'night': night,
-            'ap_delta_fog_minus_night': (
-                None if fog.get('ap') is None or night.get('ap') is None
-                else fog['ap'] - night['ap']),
-            'recall_delta_fog_minus_night': (
-                fog.get('recall', 0.0) - night.get('recall', 0.0)),
-            'fn_delta_fog_minus_night': (
-                fog.get('fn', 0) - night.get('fn', 0)),
-            'fp_delta_fog_minus_night': (
-                fog.get('fp', 0) - night.get('fp', 0)),
-        }
-    write_json(os.path.join(comparison_dir, 'fog_night_comparison.json'),
-               comparison)
-    comparison_rows = []
-    for name in class_names:
-        item = comparison['per_class'][name]
-        comparison_rows.append({
-            'class_name': name,
-            'fog_ap': item['fog'].get('ap'),
-            'night_ap': item['night'].get('ap'),
-            'fog_recall': item['fog'].get('recall'),
-            'night_recall': item['night'].get('recall'),
-            'fog_fn': item['fog'].get('fn'),
-            'night_fn': item['night'].get('fn'),
-            'fog_fp': item['fog'].get('fp'),
-            'night_fp': item['night'].get('fp'),
-        })
-    write_csv(os.path.join(comparison_dir, 'fog_night_comparison.csv'),
-              comparison_rows,
-              ('class_name', 'fog_ap', 'night_ap', 'fog_recall',
-               'night_recall', 'fog_fn', 'night_fn', 'fog_fp', 'night_fp'))
-    scale_rows = []
-    for size_name in ('small', 'medium', 'large'):
-        fog_size = summaries['fog']['per_size'][size_name]
-        night_size = summaries['night']['per_size'][size_name]
-        scale_rows.append({
-            'size': size_name,
-            'fog_gt': fog_size['gt'], 'night_gt': night_size['gt'],
-            'fog_tp': fog_size['tp'], 'night_tp': night_size['tp'],
-            'fog_fp': fog_size['fp'], 'night_fp': night_size['fp'],
-            'fog_fn': fog_size['fn'], 'night_fn': night_size['fn'],
-            'fog_recall': fog_size['recall'],
-            'night_recall': night_size['recall'],
-            'recall_delta_fog_minus_night': (
-                fog_size['recall'] - night_size['recall']),
-        })
-    write_csv(os.path.join(comparison_dir, 'fog_night_scale_comparison.csv'),
-              scale_rows,
-              ('size', 'fog_gt', 'night_gt', 'fog_tp', 'night_tp',
-               'fog_fp', 'night_fp', 'fog_fn', 'night_fn',
-               'fog_recall', 'night_recall',
-               'recall_delta_fog_minus_night'))
-
-    report = [
-        '# U3-A2 Baseline 全量检测错误分析', '',
-        '本报告只描述当前 Baseline 在完整 Fog/Night 测试集上的统计结果。',
-        '没有进行模型训练或频率调制比较。', '',
-        '## Overall', '',
-        '| Domain | Images | GT | Predictions | TP | FP | FN | Precision | Recall | F1 | mAP |',
-        '|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|',
-    ]
-    for alias in ('fog', 'night'):
-        item = summaries[alias]['overall']
-        report.append(
-            '| %s | %d | %d | %d | %d | %d | %d | %.4f | %.4f | %.4f | %.4f |' % (
-                alias, item['images'], item['gt'], item['predictions'],
-                item['tp'], item['fp'], item['fn'], item['precision'],
-                item['recall'], item['f1'], item['mAP']))
-    report.extend(['', '## Primary error counts', '',
-                   '| Domain | Class confusion | Localization | FN | Duplicate | Background FP |',
-                   '|---|---:|---:|---:|---:|---:|'])
-    for alias in ('fog', 'night'):
-        item = summaries[alias]['primary_error_types']
-        report.append('| %s | %d | %d | %d | %d | %d |' % (
-            alias, item['class_confusion'], item['localization_error'],
-            item['false_negative'], item['duplicate_detection'],
-            item['background_fp']))
-    report.extend([
-        '', '## Class-level comparison', '',
-        '| Class | Fog AP | Night AP | Fog Recall | Night Recall | Fog FN | Night FN | Fog FP | Night FP |',
-        '|---|---:|---:|---:|---:|---:|---:|---:|---:|'])
-    for name in class_names:
-        item = comparison['per_class'][name]
-        report.append('| %s | %s | %s | %.3f | %.3f | %d | %d | %d | %d |' % (
-            name,
-            'N/A' if item['fog'].get('ap') is None else '%.3f' % item['fog']['ap'],
-            'N/A' if item['night'].get('ap') is None else '%.3f' % item['night']['ap'],
-            item['fog'].get('recall', 0.0), item['night'].get('recall', 0.0),
-            item['fog'].get('fn', 0), item['night'].get('fn', 0),
-            item['fog'].get('fp', 0), item['night'].get('fp', 0)))
-    fog_overall = summaries['fog']['overall']
-    night_overall = summaries['night']['overall']
-    report.extend([
-        '', '## Fog minus Night overall deltas', '',
-        '- mAP: %+.4f.' % (fog_overall['mAP'] - night_overall['mAP']),
-        '- Precision: %+.4f.' % (fog_overall['precision'] - night_overall['precision']),
-        '- Recall: %+.4f.' % (fog_overall['recall'] - night_overall['recall']),
-        '- F1: %+.4f.' % (fog_overall['f1'] - night_overall['f1']),
-        '',
-    ])
-    report.extend([
-        '', '## Primary error shares (share of all non-TP primary events)', '',
-        '| Domain | Error | Count | Share |',
-        '|---|---|---:|---:|'])
-    for alias in ('fog', 'night'):
-        summary = summaries[alias]
-        for name in ('false_negative', 'background_fp', 'class_confusion',
-                     'duplicate_detection', 'localization_error'):
-            report.append('| %s | %s | %d | %.3f |' % (
-                alias, name, summary['primary_error_types'][name],
-                summary['primary_error_shares'][name]))
-    report.extend(['', '## Main findings from full-set counts', ''])
-    for alias in ('fog', 'night'):
-        item = summaries[alias]
-        primary = item['primary_error_types']
-        dominant = sorted(primary.items(), key=lambda pair: (-pair[1], pair[0]))[0]
-        weak_recall = sorted(
-            (row for row in item['per_class'].values() if row['gt'] > 0),
-            key=lambda row: (row['recall'], row['class_name']))[:3]
-        high_fn = sorted(
-            item['per_class'].values(),
-            key=lambda row: (-row['fn'], row['class_name']))[:3]
-        hard_scale = sorted(
-            (row for row in item['per_size'].values() if row['gt'] > 0),
-            key=lambda row: (row['recall'], row['size']))
-        report.append('### %s' % alias.title())
-        report.append('- Dominant primary error: %s (%d).' % dominant)
-        report.append('- Lowest-recall classes: %s.' % (
-            ', '.join('%s %.3f' % (row['class_name'], row['recall'])
-                      for row in weak_recall) or 'unavailable'))
-        report.append('- Largest FN classes: %s.' % (
-            ', '.join('%s %d' % (row['class_name'], row['fn'])
-                      for row in high_fn) or 'unavailable'))
-        report.append('- Hardest scale by object-level recall: %s.' % (
-            '%s %.3f' % (hard_scale[0]['size'], hard_scale[0]['recall'])
-            if hard_scale else 'unavailable'))
-        strata = item['scene_strata']
-        report.append('- Low-light proxy FN rate: %.3f (GT=%d, FN=%d); other images: %.3f (GT=%d, FN=%d).' % (
-            strata['low_light_yes']['fn_rate'], strata['low_light_yes']['gt'],
-            strata['low_light_yes']['fn'], strata['low_light_no']['fn_rate'],
-            strata['low_light_no']['gt'], strata['low_light_no']['fn']))
-        report.append('- Low-contrast proxy FN rate: %.3f (GT=%d, FN=%d); other images: %.3f (GT=%d, FN=%d).' % (
-            strata['low_contrast_yes']['fn_rate'], strata['low_contrast_yes']['gt'],
-            strata['low_contrast_yes']['fn'], strata['low_contrast_no']['fn_rate'],
-            strata['low_contrast_no']['gt'], strata['low_contrast_no']['fn']))
-        occ = item['occlusion_strata']
-        occlusion_ok = item['occlusion_annotation_available']
-        report.append('- Occluded GT FN rate: %s; non-occluded GT FN rate: %s.' % (
-            ('%.3f (GT=%d)' % (occ['occluded']['fn_rate'], occ['occluded']['gt']))
-            if occlusion_ok and occ['occluded']['gt'] else 'UNAVAILABLE',
-            ('%.3f (GT=%d)' % (occ['not_occluded']['fn_rate'], occ['not_occluded']['gt']))
-            if occlusion_ok and occ['not_occluded']['gt'] else 'UNAVAILABLE'))
-        auxiliary = item['auxiliary_attributes']
-        report.append('- Auxiliary misses: low-confidence=%d, small=%d, occlusion=%d, dense-scene=%d.' % (
-            auxiliary['low_confidence_miss'], auxiliary['small_object_miss'],
-            auxiliary['occlusion_miss'], auxiliary['dense_scene_miss']))
-        report.append('')
-    report.extend([
-        '## Evidence limits', '',
-        '- Fog and Night statistics use every dataset image; the 32 cases per domain are visualization-only.',
-        '- AP comes directly from the repository VOC evaluator with IoU=0.50 and use_07_metric=False.',
-        '- Low-light and low-contrast are image luminance proxies and cannot establish causality.',
-        '- Occlusion statistics are only available when XML occluded flags align one-to-one with dataset GT objects.',
-        '- Low-confidence misses are observable only for candidates retained by the detector postprocessor.',
-        '- Error-count rankings identify where errors accumulate; they do not establish a model-mechanism cause.',
-        '- Targeted optimization priorities must be selected after reviewing the per-image JSON and case images.',
-    ])
-    final_path = os.path.join(final_dir, 'final_error_analysis_report.md')
-    with open(final_path, 'w') as stream:
-        stream.write('\n'.join(report) + '\n')
-    shutil.copy2(final_path, os.path.join(
-        args.output, 'final_error_analysis_report.md'))
-
-    provenance = {
-        'config_file': os.path.abspath(args.config_file),
-        'config_sha256': sha256_file(args.config_file),
-        'git_sha': subprocess.check_output(
-            ['git', 'rev-parse', 'HEAD']).decode('ascii').strip(),
-        'domains': {
-            alias: {
-                'dataset_name': dataset_name,
-                'images': summaries[alias]['images'],
-                'prediction_file': os.path.abspath(path),
-                'prediction_sha256': sha256_file(path),
-            }
-            for (alias, dataset_name), path in zip(
-                DOMAINS, (args.fog_predictions, args.night_predictions))
-        },
-        'matching': {
-            'iou': 0.5, 'localization_iou_low': 0.1,
-            'priority': ['true_positive', 'class_confusion',
-                         'localization_error', 'false_negative',
-                         'duplicate_detection', 'background_fp'],
-        },
-        'scale_thresholds_relative_to_image_area': {
-            'small_lt': core.SIZE_THRESHOLDS[0],
-            'medium_lt': core.SIZE_THRESHOLDS[1],
-            'large_gte': core.SIZE_THRESHOLDS[1],
-        },
-        'image_attribute_heuristics': {
-            'low_light_mean_gray_lt': args.low_light_threshold,
-            'low_contrast_p90_minus_p10_lt': args.low_contrast_threshold,
-            'dense_scene_gt_count_ge': 5,
-        },
-        'scientific_claims': 'DESCRIPTIVE_ONLY',
-    }
-    write_json(os.path.join(args.output, 'provenance.json'), provenance)
-    print(json.dumps({
-        'output': os.path.abspath(args.output),
-        'fog': summaries['fog']['overall'],
-        'night': summaries['night']['overall'],
-    }, indent=2, sort_keys=True))
+    root = args.run_dir
+    with open(args.manifest) as stream:
+        identity = json.load(stream)
+    u1.verify_identity(identity, args.checkpoint, args.config_file)
+    with open(os.path.join(root, 'provenance.json')) as stream:
+        provenance = json.load(stream)
+    with open(os.path.join(root, 'checkpoint_audit.json')) as stream:
+        audit = json.load(stream)
+    if (provenance['checkpoint_audit_sha256'] != sha256_file(os.path.join(root, 'checkpoint_audit.json'))
+            or audit['identity'] != identity or audit['asan_loaded'] is not False
+            or provenance['manifest_sha256'] != sha256_file(args.manifest)
+            or provenance['git_sha'] != subprocess.check_output(
+                ['git', 'rev-parse', 'HEAD']).decode('ascii').strip()):
+        raise RuntimeError('Unverified U1 lineage')
+    u1.verify_cache(root, provenance, identity)
+    # Exclusive lock also prevents a second CPU worker from overwriting partial results.
+    with open(os.path.join(root, 'analysis.log'), 'x', encoding='utf8') as stream:
+        from detection.data.build import DATASETS
+        _, datasets = _build_datasets(args.config_file)
+        summaries = {}
+        for (alias, name), dataset in zip(DOMAINS, datasets):
+            meta = provenance['domains'][alias]
+            if (DATASETS[name] != meta['registration']
+                    or core.ids_digest(dataset.ids) != meta['ids_sha256']):
+                raise RuntimeError('Dataset registration or split IDs changed')
+            path = os.path.join(root, 'predictions', 'u1_' + name + '_predictions.pkl')
+            data = analyze_domain(alias, name, dataset, path, DATASETS[name]['root'],
+                                  root, .5, 60., 40.)
+            official = meta['voc']
+            for key in ('images', 'mAP', 'mREC'):
+                if abs(data['overall'][key] - official[key]) > 1e-10:
+                    raise RuntimeError('Project VOC parity failed: ' + key)
+            for cls in core.CLASSES:
+                for field, key in [('AP', 'ap'), ('Recall', 'voc_recall')]:
+                    a, b = official['per_class'][cls][field], data['per_class'][cls][key]
+                    if a != b and (a is None or b is None or abs(a - b) > 1e-10):
+                        raise RuntimeError('Class VOC mismatch: ' + cls)
+            summaries[alias] = data
+            stream.write(json.dumps(data['overall'], sort_keys=True) + '\n')
+            stream.flush()
+        u1.verify_cache(root, provenance, identity)
+        u1.verify_identity(identity, args.checkpoint, args.config_file)
+        report(root, summaries, provenance)
+        write_json(os.path.join(root, 'analysis_complete.json'),
+                   dict(status='FULL_VOC_PARITY', images={
+                       alias: summary['images'] for alias, summary in summaries.items()}))
 
 
 if __name__ == '__main__':

@@ -119,9 +119,9 @@ def evaluate_domain(engine, model, loader, device, directory):
     arrays = captured[0]
     classes = {}
     for index, (ap, recall) in enumerate(zip(arrays['ap'], arrays['recall'])):
-        if not index or index >= len(dataset.IS_USE) or not dataset.IS_USE[index]:
+        if index >= len(dataset.IS_USE) or not dataset.IS_USE[index]:
             continue
-        maximum = (float(max(recall)) if ap != 0 and recall is not None
+        maximum = (float(max(recall)) if recall is not None
                    and hasattr(recall, '__len__') and len(recall) else 0.0)
         category = str(dataset.CLASSES[index])
         category = {'bicycle': 'bike', 'motorcycle': 'motor'}.get(category, category)

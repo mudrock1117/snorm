@@ -48,7 +48,7 @@ def voc_evaluation(dataset, predictions, output_dir, iteration=None, use_07_metr
     result_str = ""
     max_recalls = []
     for i, (ap, recall) in enumerate(zip(result["ap"], result['recall'])):
-        if i == 0:  # skip background
+        if i == 0 and str(class_names[0]).lower() in ('background', '__background__', 'bg'):
             continue
         
         # 确保i在is_use的范围内
@@ -58,8 +58,6 @@ def voc_evaluation(dataset, predictions, output_dir, iteration=None, use_07_metr
         if not is_use[i]:
             continue
         
-        if ap == 0.0:
-            recall = 0.0
         max_recall = np.max(recall) if recall is not None and hasattr(recall, '__len__') and len(recall) > 0 else 0.0
         max_recalls.append(max_recall)
         print(class_names[i], ap, max_recall)

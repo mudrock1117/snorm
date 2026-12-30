@@ -7,6 +7,8 @@ duplicate_detection, background_fp.
 from __future__ import division
 
 import math
+import hashlib
+import json
 
 import numpy as np
 
@@ -185,6 +187,10 @@ def prf(tp, fp, fn):
 
 
 def assert_accounting(events, expected_gt, expected_predictions):
+    for field, number in [('gt_index', expected_gt), ('pred_index', expected_predictions)]:
+        used = [event[field] for event in events if event[field] is not None]
+        if sorted(used) != list(range(number)):
+            raise RuntimeError('Duplicate or missing ' + field)
     counts = counts_from_events(events)
     if counts['gt'] != int(expected_gt):
         raise RuntimeError('GT accounting mismatch: %d != %d' % (
@@ -204,7 +210,8 @@ def select_case_records(records, limit=32):
     priorities = (
         'false_negative', 'background_fp', 'class_confusion',
         'duplicate_detection', 'localization_error',
-        'small_object_miss', 'occlusion_miss', 'dense_scene_miss',
+        'small_object_miss', 'occlusion_miss', 'low_light_miss',
+        'low_contrast_miss', 'dense_scene_miss',
     )
     by_type = {}
     for kind in priorities:
@@ -214,8 +221,9 @@ def select_case_records(records, limit=32):
             attrs = set()
             for event in record.get('events', []):
                 attrs.update(event.get('attributes', []))
-            if kind in types or kind in attrs:
-                severity = len(record.get('events', []))
+            if (kind in types or kind in attrs) and types - {'true_positive'}:
+                severity = sum(event['type'] == kind or kind in event.get('attributes', [])
+                               for event in record['events'])
                 candidates.append((-severity, str(record['image_id']), record))
         by_type[kind] = [item[2] for item in sorted(candidates)]
     selected = []
@@ -226,6 +234,7 @@ def select_case_records(records, limit=32):
             for record in by_type[kind]:
                 image_id = str(record['image_id'])
                 if image_id not in used:
+                    record['selected_for'] = kind
                     selected.append(record)
                     used.add(image_id)
                     progressed = True
@@ -234,11 +243,124 @@ def select_case_records(records, limit=32):
                 break
         if not progressed:
             break
-    if len(selected) < limit:
-        rest = sorted(
-            (record for record in records
-             if str(record['image_id']) not in used),
-            key=lambda record: (
-                -len(record.get('events', [])), str(record['image_id'])))
-        selected.extend(rest[:limit - len(selected)])
     return selected
+
+
+CLASSES = ('bus', 'bike', 'car', 'motor', 'person', 'rider', 'truck')
+
+
+def canonical(name):
+    return {'bicycle': 'bike', 'motorcycle': 'motor'}.get(str(name), str(name))
+
+
+def check_classes(dataset):
+    if tuple(map(canonical, dataset.CLASSES)) != CLASSES:
+        raise RuntimeError('Expected bus=0 through truck=6 in BDD order')
+    if hasattr(dataset, 'IS_USE') and not all(dataset.IS_USE[:7]):
+        raise RuntimeError('Inactive BDD category')
+
+
+def ids_digest(ids):
+    ids = list(map(str, ids))
+    if not ids or len(set(ids)) != len(ids):
+        raise RuntimeError('Missing or duplicate split IDs')
+    return hashlib.sha256(json.dumps(ids).encode('ascii')).hexdigest()
+
+
+def check_coverage(dataset, predictions):
+    ids = list(map(str, dataset.ids))
+    ids_digest(ids)
+    if len(ids) != len(dataset) or set(ids) != set(predictions):
+        raise RuntimeError('Prediction coverage mismatch: missing=%d extra=%d' %
+                           (len(set(ids) - set(predictions)), len(set(predictions) - set(ids))))
+
+
+def voc_recalls(result):
+    values = {}
+    for i, name in enumerate(CLASSES):
+        r = result['recall'][i] if i < len(result['recall']) else None
+        values[name] = float(max(r)) if r is not None and len(r) else 0.
+    return values
+
+
+def add_rates(row):
+    row['predictions'] = row['tp'] + row['fp']
+    row['fn_rate'] = float(row['fn']) / row['gt'] if row['gt'] else None
+    row['fp_rate'] = float(row['fp']) / row['predictions'] if row['predictions'] else None
+    row.update(prf(row['tp'], row['fp'], row['fn']))
+    if row['tp'] + row['fn'] != row['gt']:
+        raise RuntimeError('Class accounting mismatch')
+    return row
+
+
+def class_counts(events, gt, pred):
+    rows = {name: dict(gt=gt.count(name), tp=0, fp=0, fn=0) for name in CLASSES}
+    for e in events:
+        if e['type'] == 'true_positive':
+            rows[e['gt_class']]['tp'] += 1
+        else:
+            if e['gt_index'] is not None:
+                rows[e['gt_class']]['fn'] += 1
+            if e['pred_index'] is not None:
+                rows[e['pred_class']]['fp'] += 1
+    for name, row in rows.items():
+        if add_rates(row)['predictions'] != pred.count(name):
+            raise RuntimeError('Class prediction accounting mismatch: ' + name)
+    return rows
+
+
+def slice_metrics(records):
+    # GT-associated errors use GT denominators. For unmatched predictions
+    # the class/scale is the prediction's; unknown GT flags are never inferred.
+    from collections import Counter, defaultdict
+    groups = defaultdict(Counter)
+    confusion = {cls: dict.fromkeys(CLASSES, 0) for cls in CLASSES}
+    for row in records:
+        flags = row['image_attributes']
+        scenes = ['light_' + str(int(flags['low_light_proxy'])),
+                  'contrast_' + str(int(flags['low_contrast_proxy'])),
+                  'dense_' + str(int(row['dense_scene_heuristic']))]
+        for group in scenes:
+            groups[group]['images'] += 1
+            groups[group]['predictions'] += row['counts']['predictions']
+        for e in row['events']:
+            kind = e['type']
+            if kind == 'class_confusion':
+                confusion[e['gt_class']][e['pred_class']] += 1
+            for group in scenes:
+                groups[group][kind] += 1
+            idx = e['gt_index']
+            pred_index = e['pred_index']
+            if pred_index is not None:
+                pred = row['predictions'][pred_index]
+                for key in ('size_' + pred['size'], 'class_' + pred['class']):
+                    groups[key]['predictions'] += 1
+                    if idx is None:
+                        groups[key][kind] += 1
+            if idx is None:
+                continue
+            obj = row['gt_objects'][idx]
+            attrs = obj['attributes'] or {}
+            keys = ['size_' + obj['size'], 'class_' + obj['class']]
+            for flag in ('occluded', 'truncated', 'difficult'):
+                if attrs.get(flag) is not None:
+                    keys.append(flag + '_' + str(int(attrs[flag])))
+            for key in scenes + keys:
+                groups[key]['gt'] += 1
+                groups[key]['fn'] += int(kind != 'true_positive')
+            for key in keys:
+                groups[key][kind] += 1
+    for flag in ('light', 'contrast', 'dense', 'occluded', 'truncated', 'difficult'):
+        for state in (0, 1):
+            groups[flag + '_' + str(state)]
+    for key in ('small', 'medium', 'large'):
+        groups['size_' + key]
+    for key, counts in groups.items():
+        for metric in ('gt', 'images', 'fn', 'predictions', 'duplicate_detection',
+                       'class_confusion', 'localization_error', 'false_negative', 'background_fp'):
+            counts.setdefault(metric, 0)
+        for metric in ('fn', 'class_confusion', 'localization_error', 'false_negative'):
+            counts[metric + '_rate'] = (counts[metric] / counts['gt'] if counts['gt'] else None)
+        counts['duplicate_rate'] = (counts['duplicate_detection'] / counts['predictions']
+                                    if counts['predictions'] else None)
+    return dict(groups), confusion
