@@ -146,6 +146,7 @@ class RPN(nn.Module):
             os.environ.get('SNORM_EXPERIMENT', 'E0')
             == 'ASAN_A5_SMALL_OBJECT_REFINE'
         )
+        slo = getattr(self, '_u3_a3_slo', None)
         small_matched_flags = []
         gt_count = 0
         small_gt_count = 0
@@ -162,14 +163,20 @@ class RPN(nn.Module):
             anchors_per_image = anchors[batch_id]
             img_width, img_height = img_metas[batch_id]['img_shape']
 
-            match_quality_matrix = box_ops.box_iou(target['boxes'], anchors_per_image)
-            matched_idxs = self.matcher(match_quality_matrix)
-
-            matched_idxs_for_target = matched_idxs.clamp(0)
-            
-            #print('--00:', target['boxes'].size(), matched_idxs_for_target.size())
-            target_boxes = target['boxes'][matched_idxs_for_target]
+            if getattr(self, '_u3_a3', False) and not len(target['boxes']):
+                # All background. Encode each box against itself to avoid log(0).
+                matched_idxs = anchors_per_image.new_full(
+                    (len(anchors_per_image),), Matcher.BELOW_LOW_THRESHOLD, dtype=torch.long)
+                target_boxes = anchors_per_image
+            else:
+                match_quality_matrix = box_ops.box_iou(target['boxes'], anchors_per_image)
+                matched_idxs = self.matcher(match_quality_matrix)
+                matched_idxs_for_target = matched_idxs.clamp(0)
+                target_boxes = target['boxes'][matched_idxs_for_target]
             real_boxes.append(target_boxes)
+            if slo is not None:
+                small_matched_flags.append(slo.matched(
+                    target['boxes'], img_metas[batch_id], matched_idxs))
             if a5_small_enabled:
                 image_area = float(img_width) * float(img_height)
                 if image_area <= 0.0:
@@ -326,12 +333,19 @@ class RPN(nn.Module):
                 'weighted_reg_loss': box_loss.detach(),
             }
         else:
-            box_loss = smooth_l1_loss(
-                box_regression[sampled_pos_inds],
-                regression_targets[sampled_pos_inds],
-                beta=1.0 / 9,
-                size_average=False,
-            ) / (sampled_inds.numel())
+            if slo is not None:
+                box_loss = slo.regression(
+                    'rpn', box_regression[sampled_pos_inds],
+                    regression_targets[sampled_pos_inds],
+                    cat(small_matched_flags)[sampled_pos_inds],
+                    sampled_inds.numel(), beta=1.0 / 9)
+            else:
+                box_loss = smooth_l1_loss(
+                    box_regression[sampled_pos_inds],
+                    regression_targets[sampled_pos_inds],
+                    beta=1.0 / 9,
+                    size_average=False,
+                ) / (sampled_inds.numel())
 
             objectness_loss = F.binary_cross_entropy_with_logits(
                 objectness[sampled_inds], labels[sampled_inds]

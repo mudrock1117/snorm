@@ -176,7 +176,7 @@ BOX_PREDICTORS = {
 
 def fastrcnn_loss(
         class_logits, box_regression, labels, regression_targets,
-        small_positive_flags=None, small_positive_weight=1.0):
+        small_positive_flags=None, small_positive_weight=1.0, slo=None):
     labels = cat(labels, dim=0)
     regression_targets = cat(regression_targets, dim=0)
 
@@ -187,6 +187,13 @@ def fastrcnn_loss(
     labels_pos = labels[sampled_pos_inds_subset]
     N, num_classes = class_logits.shape
     box_regression = box_regression.reshape(N, -1, 4)
+
+    if slo is not None:
+        flags = cat(small_positive_flags, dim=0)[sampled_pos_inds_subset]
+        regression = slo.regression(
+            'roi', box_regression[sampled_pos_inds_subset, labels_pos],
+            regression_targets[sampled_pos_inds_subset], flags, labels.numel(), beta=1.)
+        return F.cross_entropy(class_logits, labels), regression
 
     if small_positive_flags is None:
         classification_loss = F.cross_entropy(class_logits, labels)
@@ -316,11 +323,21 @@ class BoxHead(nn.Module):
         )
         if self.training and targets is not None and test_exm==0:
             #print('---3:', test_exm)
+            if (getattr(self, '_u3_a3', False) and len(proposals) == 1
+                    and not len(proposals[0])):
+                # No proposal survived the existing filters. There is no ROI
+                # to classify or regress. Keep both paths connected to P6.
+                zero = features.sum() * 0.
+                slo = getattr(self, '_u3_a3_slo', None)
+                if slo is not None:
+                    slo.stats.update(roi_positive=0, roi_small=0)
+                loss = dict(rcnn_cls_loss=zero, rcnn_reg_loss=zero)
+                return [], loss, proposals, None, None, None, [], {}, None
             with torch.no_grad():
                 training_samples = self.select_training_samples(
                     proposals, targets, img_metas
                 )
-                if a5_small_enabled:
+                if a5_small_enabled or getattr(self, '_u3_a3_slo', None) is not None:
                     (proposals, labels, regression_targets, masks,
                      small_positive_flags) = training_samples
                 else:
@@ -382,6 +399,10 @@ class BoxHead(nn.Module):
                 )
                 loss_audit.update(self._a5_small_sampling_audit)
                 self._a5_small_audit = loss_audit
+            elif getattr(self, '_u3_a3_slo', None) is not None:
+                classification_loss, box_loss = fastrcnn_loss(
+                    class_logits, box_regression, labels, regression_targets,
+                    small_positive_flags, slo=self._u3_a3_slo)
             else:
                 classification_loss, box_loss = fastrcnn_loss(
                     class_logits, box_regression, labels,
@@ -807,6 +828,7 @@ class BoxHead(nn.Module):
             os.environ.get('SNORM_EXPERIMENT', 'E0')
             == 'ASAN_A5_SMALL_OBJECT_REFINE'
         )
+        slo = getattr(self, '_u3_a3_slo', None)
         small_positive_flags = []
         gt_count = 0
         small_gt_count = 0
@@ -818,13 +840,21 @@ class BoxHead(nn.Module):
             target = targets[batch_id]
             proposals_per_image = proposals[batch_id]
 
-            match_quality_matrix = box_ops.box_iou(target['boxes'], proposals_per_image)
-            matched_idxs = self.matcher(match_quality_matrix)
-
-            matched_idxs_for_target = matched_idxs.clamp(0)
-
-            target_boxes = target['boxes'][matched_idxs_for_target]
-            target_labels = target['labels'][matched_idxs_for_target]
+            if getattr(self, '_u3_a3', False) and not len(target['boxes']):
+                # All background. Encode each box against itself to avoid log(0).
+                matched_idxs = proposals_per_image.new_full(
+                    (len(proposals_per_image),), Matcher.BELOW_LOW_THRESHOLD, dtype=torch.long)
+                target_boxes = proposals_per_image
+                target_labels = target['labels'].new_zeros((len(proposals_per_image),))
+            else:
+                match_quality_matrix = box_ops.box_iou(target['boxes'], proposals_per_image)
+                matched_idxs = self.matcher(match_quality_matrix)
+                matched_idxs_for_target = matched_idxs.clamp(0)
+                target_boxes = target['boxes'][matched_idxs_for_target]
+                target_labels = target['labels'][matched_idxs_for_target]
+            if slo is not None:
+                small_positive_flags.append(slo.matched(
+                    target['boxes'], img_metas[batch_id], matched_idxs))
             if a5_small_enabled:
                 if img_metas is None:
                     raise RuntimeError(
@@ -850,7 +880,7 @@ class BoxHead(nn.Module):
                 gt_count += int(target['boxes'].size(0))
                 small_gt_count += int(small_gt.long().sum().item())
 
-            if 'masks' in target:
+            if 'masks' in target and (len(target['boxes']) or not getattr(self, '_u3_a3', False)):
                 target_masks = target['masks'][matched_idxs_for_target]
                 masks.append(target_masks)
 
@@ -881,13 +911,15 @@ class BoxHead(nn.Module):
             proposals[img_idx] = proposals[img_idx][img_sampled_inds]
             labels[img_idx] = labels[img_idx][img_sampled_inds]
             regression_targets[img_idx] = regression_targets[img_idx][img_sampled_inds]
-            if a5_small_enabled:
+            if a5_small_enabled or slo is not None:
                 small_positive_flags[img_idx] = (
                     small_positive_flags[img_idx][img_sampled_inds]
                 )
             if len(masks) > 0:
                 masks[img_idx] = masks[img_idx][img_sampled_inds]
 
+        if slo is not None:
+            return proposals, labels, regression_targets, masks, small_positive_flags
         if a5_small_enabled:
             self._a5_small_sampling_audit = {
                 'gt_count': gt_count,

@@ -357,12 +357,18 @@ class RenderPipeline(object):
         self.replicas = []
 
 
-def main():
+def main(experiment=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--config-file', required=True)
     parser.add_argument('--resume', action='store_true')
     parser.add_argument('--base-only', action='store_true')
+    if experiment is not None:
+        experiment.add_arguments(parser)
     args = parser.parse_args()
+    # Existing A0 entry and checkpoint schema remain the default.
+    output = OUTPUT
+    if experiment is not None:
+        output = experiment.prepare(args, BASE, sha_file)
     authorize()
     audit = os.environ.get(AUDIT) == '1'
     if (audit or args.base_only) and args.resume:
@@ -382,6 +388,8 @@ def main():
 
     cfg.merge_from_file(args.config_file)
     cfg.freeze()
+    if experiment is not None:
+        experiment.check_config(cfg)
     for name in ('C1_SOURCE_DIVERSIFICATION', 'SELECTIVE_AHDR', 'B2_OBJECT_AWARE',
                  'C2_STRUCTURE_GUIDANCE', 'C3_DETECTION_BENEFIT',
                  'C3V2_DETECTION_SEMANTIC_BENEFIT'):
@@ -416,12 +424,15 @@ def main():
     indices = dict((value, index) for index, value in enumerate(ids))
 
     def batches(image_ids):
+        # An iterator construction draws a base seed. Keep that draw out of
+        # the global sampler RNG when rebuilding a partially consumed epoch.
+        extra = {} if experiment is None else dict(generator=torch.Generator().manual_seed(0))
         return DataLoader(dataset, batch_size=1,
                           sampler=[indices[value] for value in image_ids],
-                          num_workers=0, collate_fn=loader.collate_fn)
+                          num_workers=0, collate_fn=loader.collate_fn, **extra)
 
-    os.makedirs(OUTPUT, exist_ok=True)
-    split_path = os.path.join(OUTPUT, 'source_manifest.json')
+    os.makedirs(output, exist_ok=True)
+    split_path = os.path.join(output, 'source_manifest.json')
     if os.path.exists(split_path):
         with open(split_path) as stream:
             if json.load(stream) != split:
@@ -430,6 +441,8 @@ def main():
         write_json(split_path, split)
 
     model = build_detectors(cfg).eval()
+    if experiment is not None:
+        experiment.check_transform(dataset)
     teacher = model.teacher
     renderer = teacher.proj_norm.render_net
     if teacher.proj_norm.asan is not None:
@@ -454,6 +467,8 @@ def main():
                 teacher_state[name] = value
     checked_state(teacher, teacher_state)
     del checkpoint, incoming, teacher_state
+    if experiment is not None:
+        experiment.bind(teacher)
     initial_hash = checksum(teacher)
     frozen_hash = checksum(teacher, 'proj_norm.render_net.')
     mp_enabled = os.environ.get(MP) == '1'
@@ -522,6 +537,8 @@ def main():
                                             detector_device=mp_devices[-1],
                                             implementation='differentiable_replicate',
                                             visible_devices=os.environ.get('CUDA_VISIBLE_DEVICES'))
+    if experiment is not None:
+        experiment.register(provenance, parameters, initial_hash, output, split, args.resume)
     print('[U3-A0]', json.dumps(provenance, sort_keys=True))
 
     def assert_frozen():
@@ -576,7 +593,10 @@ def main():
     def losses(images, metas, targets):
         p6 = render(images, targets)
         memory_report('backbone begin')
-        features = teacher.back_norm_w_snorm(p6)
+        if experiment is None:
+            features = teacher.back_norm_w_snorm(p6)
+        else:
+            features = experiment.features(teacher, images, p6, metas, targets)
         memory_report('backbone complete')
         # Only root flags select loss branches. Children keep eval behavior.
         teacher.rpn_norm.training = True
@@ -595,6 +615,8 @@ def main():
         if set(terms) != set(KEYS) or any(
                 not math.isfinite(float(value.detach().item())) for value in terms.values()):
             raise RuntimeError('Missing, extra or non-finite detection losses')
+        if experiment is not None:
+            experiment.augment(terms)
         return p6, terms
 
     def validate(step):
@@ -616,12 +638,13 @@ def main():
                                     iou_thresh=0.5, use_07_metric=False)
         ap = dict((str(dataset.CLASSES[i]), float(value) if np.isfinite(value) else None)
                   for i, value in enumerate(result['ap'])
-                  if i and i < len(dataset.CLASSES) and dataset.IS_USE[i])
+                  if (i or experiment is not None) and i < len(dataset.CLASSES)
+                  and dataset.IS_USE[i])
         score = float(result['map'])
         if not math.isfinite(score):
             raise RuntimeError('Non-finite source validation AP')
         print('[U3-A0 source AP]', step, score, ap)
-        write_json(os.path.join(OUTPUT, 'source_ap_{:03d}.json'.format(step)),
+        write_json(os.path.join(output, 'source_ap_{:03d}.json'.format(step)),
                    dict(provenance=provenance, step=step, mAP=score, per_class_ap=ap))
         return score
 
@@ -748,7 +771,8 @@ def main():
             print('[G0]', image_id, stats, 'step_grad_norms', step_norms,
                   'AHDR_grad_norm', norm, 'P6_exact_equal', exact)
             step_outputs[:] = []
-            if seen == set(KEYS) and norm > 0 and min(step_norms) > 0:
+            accepted = (experiment is None or experiment.gradient_seen(stats))
+            if accepted and seen.issuperset(KEYS) and norm > 0 and min(step_norms) > 0:
                 assert_frozen()
                 if checksum(teacher) != initial_hash:
                     raise RuntimeError('G0 changed the initial model')
@@ -757,17 +781,19 @@ def main():
 
     if audit:
         run_g0()
-        write_json(os.path.join(OUTPUT, 'g0_pass.json'), provenance)
+        write_json(os.path.join(output, 'g0_pass.json'), provenance)
         return
 
-    with open(os.path.join(OUTPUT, 'g0_pass.json')) as stream:
+    with open(os.path.join(output, 'g0_pass.json')) as stream:
         if json.load(stream) != provenance:
             raise RuntimeError('G0 acceptance is stale')
     optimizer = torch.optim.AdamW(parameters, lr=1e-6, weight_decay=0)
     scheduler = torch.optim.lr_scheduler.LambdaLR(
         optimizer, lambda completed: min(1.0, (completed + 1) / 20.0))
     initial = [value.detach().cpu().clone() for value in parameters]
-    latest = os.path.join(OUTPUT, 'a0_latest.pth')
+    if experiment is not None:
+        experiment.verify_optimizer(model, optimizer)
+    latest = os.path.join(output, 'a0_latest.pth')
     best = -1.0
     start = 0
 
@@ -778,16 +804,27 @@ def main():
                      rng=(random.getstate(), np.random.get_state(),
                           torch.get_rng_state(), (torch.cuda.get_rng_state_all() if pipeline
                                                   else torch.cuda.get_rng_state())))
-        atomic(os.path.join(OUTPUT, name), lambda temp: torch.save(state, temp))
+        if experiment is not None:
+            experiment.audit_checkpoint(state, optimizer, parameters)
+        atomic(os.path.join(output, name), lambda temp: torch.save(state, temp))
 
-    if args.resume:
+    smoke = experiment is not None and experiment.smoke
+    if smoke:
+        # Rebuild from A5-0 in a fresh process for the real run.
+        best = 0.
+    elif args.resume:
         state = torch.load(latest, map_location='cpu')
-        if state['provenance'] != provenance or state['step'] not in (0, 100, 200):
+        valid_steps = (0, 100, 200) if experiment is None else (0, 50, 100, 150, 200)
+        if state['provenance'] != provenance or state['step'] not in valid_steps:
             raise RuntimeError('U3-A0 resume provenance or step mismatch')
+        if experiment is not None:
+            experiment.audit_checkpoint(state, optimizer, parameters)
         checked_state(teacher, state['model'])
         assert_frozen()
         optimizer.load_state_dict(state['optimizer'])
         scheduler.load_state_dict(state['scheduler'])
+        if experiment is not None:
+            experiment.verify_optimizer(model, optimizer)
         start, best = state['step'], state['best']
         py_rng, np_rng, cpu_rng, cuda_rng = state['rng']
         random.setstate(py_rng)
@@ -799,7 +836,7 @@ def main():
             torch.cuda.set_rng_state(cuda_rng)
         del state
     else:
-        if os.path.exists(latest) or os.path.exists(os.path.join(OUTPUT, 'a0_initial.pth')):
+        if os.path.exists(latest) or os.path.exists(os.path.join(output, 'a0_initial.pth')):
             raise RuntimeError('Existing run detected. Use --resume or archive the run.')
         best = validate(0)
         assert_frozen()
@@ -828,9 +865,18 @@ def main():
         norm = grad_norm([parameter.grad for parameter in parameters])
         if norm <= 0:
             raise RuntimeError('No AHDR gradient')
+        if experiment is not None:
+            experiment.before_update(model, parameters)
         optimizer.step()
+        if experiment is not None:
+            experiment.after_update(step, image_id, parameters, terms, norm, optimizer)
         memory_report('G1 optimizer step')
         scheduler.step()
+        if smoke:
+            assert_frozen()
+            write_json(experiment.passed, provenance)
+            print('[A3 smoke] one update verified, discarding in-memory state')
+            return
         delta = grad_norm([value.detach().cpu() - base
                            for value, base in zip(parameters, initial)])
         print('[U3-A0 step]', step, 'total', float(total.item()),
@@ -846,6 +892,9 @@ def main():
             if score > best:
                 best = score
                 save('a0_source_best.pth', step)
+            save('a0_latest.pth', step)
+        elif experiment is not None and step % 50 == 0:
+            assert_frozen()
             save('a0_latest.pth', step)
 
 
